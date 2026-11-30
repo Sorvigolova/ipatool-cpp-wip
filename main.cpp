@@ -315,7 +315,6 @@ static bool save_account(const Account& acc, const std::string& passphrase = "")
     j["storeFront"]          = std::string(acc.storeFront);
     j["password"]            = acc.password.get();
     j["pod"]                 = std::string(acc.pod);
-    j["kbsync"]              = std::string(acc.kbsync);
     j["fserial"]             = std::string(acc.fserial);
     std::string data = j.dump(2);
 
@@ -374,7 +373,6 @@ static bool load_account(Account& acc, const std::string& passphrase = "") {
         acc.lastName            = j.value("lastName", "");
         acc.storeFront          = j.value("storeFront", "");
         acc.pod                 = j.value("pod", "");
-        acc.kbsync              = j.value("kbsync", "");  // absent in older files → empty
         acc.fserial             = j.value("fserial", "");
 
         // Encrypt sensitive fields with mem key derived from machine_id
@@ -391,40 +389,22 @@ static bool load_account(Account& acc, const std::string& passphrase = "") {
 
 // ── kbsync helpers (shared by download / list-versions / get-version-metadata) ─
 
-// Ensure a kbsync blob for the volumeStoreDownload stage: reuse the cached one, or
-// generate it once (~20 s+) and cache it in the account file. Returns "" (stage
-// skipped) if there is no ent endpoint / DSID, or generation fails.
-static std::string prepare_kbsync(AppStore& store, Account& acc,
+// Generate a fresh kbsync blob for the volumeStoreDownload stage. Returns ""
+// (stage skipped) if there is no endpoint / DSID, or generation fails. Fast
+// enough via the FairPlay emulation (~3 s) that it is produced fresh every run
+// — not cached, so it can never go stale.
+static std::string prepare_kbsync(AppStore& store, const Account& acc,
                                   const std::string& volumeStoreDownloadEndpoint,
-                                  const std::string& passphrase, bool debug) {
+                                  bool debug) {
     if (volumeStoreDownloadEndpoint.empty() || acc.directoryServicesID.empty()) return "";
-    if (!acc.kbsync.empty()) return acc.kbsync;
     try {
         uint64_t dsid = std::stoull(acc.directoryServicesID);
-        acc.kbsync = SapBase64::Encode(store.generate_kbsync(dsid));
-        if (!save_account(acc, passphrase))
-            std::cerr << "Warning: could not cache kbsync in account file\n";
-        return acc.kbsync;
+        return SapBase64::Encode(store.generate_kbsync(dsid));
     } catch (const std::exception& e) {
         if (debug)
             fprintf(stderr, "[DEBUG] kbsync generation failed (%s) - "
                     "skipping volumeStoreDownload stage\n", e.what());
         return "";
-    }
-}
-
-// If resolve_download regenerated a stale kbsync mid-flight, persist the fresh
-// blob to the account file so the next run starts with a working one. (A stale
-// blob that could not be regenerated needs no action: the next run retries the
-// endpoint and regenerates again in-flight.)
-static void cache_regenerated_kbsync(AppStore& store, Account& acc,
-                                     const std::string& passphrase, bool debug) {
-    const std::string& fresh = store.regenerated_kbsync();
-    if (!fresh.empty() && fresh != acc.kbsync) {
-        acc.kbsync = fresh;
-        save_account(acc, passphrase);
-        if (debug)
-            fprintf(stderr, "[DEBUG] cached regenerated kbsync in account file\n");
     }
 }
 
@@ -657,11 +637,6 @@ static bool silent_relogin(Account& acc, const std::string& passphrase) {
         if (g_debug) store.set_debug(true);   // surface the GSA relogin exchange under --debug
         auto pwd = acc.password.decrypt();
         Account fresh = store.login_gsa(acc.email, pwd.str(), "", askCode);
-        // kbsync is bound to DSID + hardwareID, not the session token, so a
-        // token refresh must not throw it away. Same account (same DSID) →
-        // carry the cached blob over instead of forcing a ~20 s+ regen.
-        if (fresh.directoryServicesID == acc.directoryServicesID)
-            fresh.kbsync = acc.kbsync;
         if (!save_account(fresh, passphrase)) return false;
         acc = fresh;
         return true;
@@ -766,16 +741,6 @@ static void cmd_login(const Args& args) {
 
     try {
         Account acc = store.login_gsa(email, password, authCode, askCode);
-        // Preserve a cached kbsync when logging back into the same account
-        // (same DSID): it is bound to DSID + hardwareID, not the session
-        // token, so there is no need to regenerate it after a fresh login.
-        {
-            Account prev;
-            if (load_account(prev, passphrase)
-                && prev.directoryServicesID == acc.directoryServicesID
-                && !prev.kbsync.empty())
-                acc.kbsync = prev.kbsync;
-        }
         if (!save_account(acc, passphrase)) {
             std::cerr << "Warning: could not save account\n";
         }
@@ -979,7 +944,7 @@ static void cmd_list_versions(const Args& args) {
         } catch (...) { /* non-fatal: fallback disabled if bag fails */ }
 
         std::string kbsyncB64 = prepare_kbsync(store, acc, volumeStoreDownloadEndpoint,
-                                               passphrase, get(args, "debug") == "true");
+                                               get(args, "debug") == "true");
 
         if (!bundleID.empty()) {
             app = store.lookup(acc, bundleID);
@@ -988,7 +953,6 @@ static void cmd_list_versions(const Args& args) {
         }
 
         auto out = store.list_versions(acc, app, redownloadEndpoint, volumeStoreDownloadEndpoint, kbsyncB64);
-        cache_regenerated_kbsync(store, acc, passphrase, get(args, "debug") == "true");
 
         json j;
         j["externalVersionIdentifiers"] = out.externalVersionIdentifiers;
@@ -1085,7 +1049,7 @@ static void cmd_get_version_metadata(const Args& args) {
         } catch (...) { /* non-fatal */ }
 
         std::string kbsyncB64 = prepare_kbsync(store, acc, volumeStoreDownloadEndpoint,
-                                               passphrase, get(args, "debug") == "true");
+                                               get(args, "debug") == "true");
 
         App app;
         if (!bundleID.empty()) {
@@ -1095,7 +1059,6 @@ static void cmd_get_version_metadata(const Args& args) {
         }
 
         auto out = store.get_version_metadata(acc, app, versionID, redownloadEndpoint, volumeStoreDownloadEndpoint, kbsyncB64);
-        cache_regenerated_kbsync(store, acc, passphrase, get(args, "debug") == "true");
 
         // ordered_json so the keys print in this exact order (minimumOSVersion
         // right after releaseDate), not alphabetically.
@@ -1133,20 +1096,13 @@ static void cmd_get_version_metadata(const Args& args) {
 }
 
 // Test command: obtain the kbsync blob and print it, to check the FairPlay
-// emulation (storeagent FairPlayInitContext + FairPlayKeybagSyncData). No request is
-// sent to Apple.
-//
-// Caching: for the saved account's DSID, the blob is cached in the account file
-// (bound to DSID + hardwareID, survives token refresh). It is reused on the
-// next run and only regenerated with --refresh. Passing --dsid explicitly is a
-// pure generation test and neither reads nor writes the cache.
+// emulation (FairPlayInitContext + FairPlayKeybagSyncData). No request is sent
+// to Apple, and the blob is always generated fresh (~3 s) — never cached.
 static void cmd_kbsync(const Args& args) {
     std::string dsidArg    = get(args, "dsid");
     std::string passphrase = get(args, "keychain-passphrase", "");
-    bool        refresh    = get(args, "refresh") == "true";
 
     Account  acc;
-    bool     haveAccount = false;
     std::string dsidStr  = dsidArg;
 
     if (dsidStr.empty()) {
@@ -1154,8 +1110,7 @@ static void cmd_kbsync(const Args& args) {
             std::cerr << "Not logged in. Log in first or pass --dsid DSID\n";
             exit(1);
         }
-        dsidStr     = acc.directoryServicesID;
-        haveAccount = true;
+        dsidStr = acc.directoryServicesID;
     }
 
     uint64_t dsid = 0;
@@ -1176,31 +1131,11 @@ static void cmd_kbsync(const Args& args) {
     if (get(args, "debug") == "true") store.set_debug(true);
 
     std::vector<uint8_t> kbsync;
-    const char*          source = "generated";
-
-    // Cache hit: decode the stored blob and skip the ~20 s+ emulation.
-    if (haveAccount && !refresh && !acc.kbsync.empty()) {
-        try {
-            kbsync = SapBase64::Decode(acc.kbsync);
-            source = "cache";
-        } catch (const std::exception&) {
-            kbsync.clear(); // corrupt cache — fall through to regenerate
-        }
-    }
-
-    if (kbsync.empty()) {
-        try {
-            kbsync = store.generate_kbsync(dsid);
-        } catch (const std::exception& e) {
-            print_red_err(std::string("kbsync error: ") + e.what() + "\n");
-            exit(1);
-        }
-        // Persist to the account file so later runs reuse it.
-        if (haveAccount) {
-            acc.kbsync = SapBase64::Encode(kbsync);
-            if (!save_account(acc, passphrase))
-                std::cerr << "Warning: could not cache kbsync in account file\n";
-        }
+    try {
+        kbsync = store.generate_kbsync(dsid);
+    } catch (const std::exception& e) {
+        print_red_err(std::string("kbsync error: ") + e.what() + "\n");
+        exit(1);
     }
 
     // Real kbsync blobs are a few hundred bytes and start with 00 04 00 xx.
@@ -1219,7 +1154,7 @@ static void cmd_kbsync(const Args& args) {
     out["length"]  = kbsync.size();
     out["header"]  = header;
     out["kbsync"]  = SapBase64::Encode(kbsync);
-    out["source"]  = source;
+    out["source"]  = "generated";
     out["success"] = valid;
     log_output(out);
 
@@ -1422,7 +1357,7 @@ static void cmd_download(const Args& args) {
     } catch (...) { /* non-fatal: proceed without fallback */ }
 
     bool dbg = (get(args, "debug") == "true");
-    std::string kbsyncB64 = prepare_kbsync(store, acc, volumeStoreDownloadEndpoint, passphrase, dbg);
+    std::string kbsyncB64 = prepare_kbsync(store, acc, volumeStoreDownloadEndpoint, dbg);
 
     App app;
 
@@ -1629,7 +1564,6 @@ static void cmd_download(const Args& args) {
         auto out = store.download(acc, app, outputPath, versionID, progress,
                                   redownloadEndpoint, volumeStoreDownloadEndpoint, kbsyncB64,
                                   songDownloadDoneEndpoint);
-        cache_regenerated_kbsync(store, acc, passphrase, dbg);
         json dlOut;
         dlOut["output"]    = out.destinationPath;
         dlOut["purchased"] = false;
@@ -1683,7 +1617,6 @@ static void cmd_download(const Args& args) {
             auto out = store.download(acc, app, outputPath, versionID, progress,
                                       redownloadEndpoint, volumeStoreDownloadEndpoint, kbsyncB64,
                                   songDownloadDoneEndpoint);
-            cache_regenerated_kbsync(store, acc, passphrase, dbg);
             json dlOut;
             dlOut["output"]    = out.destinationPath;
             dlOut["purchased"] = true;
@@ -1701,7 +1634,6 @@ static void cmd_download(const Args& args) {
                 auto out = store.download(acc, app, outputPath, versionID, progress,
                                           redownloadEndpoint, volumeStoreDownloadEndpoint, kbsyncB64,
                                   songDownloadDoneEndpoint);
-                cache_regenerated_kbsync(store, acc, passphrase, dbg);
                 json dlOut;
                 dlOut["output"]    = out.destinationPath;
                 dlOut["purchased"] = true;
@@ -1729,7 +1661,6 @@ static void cmd_download(const Args& args) {
             auto out = store.download(acc, app, outputPath, versionID, progress,
                                       redownloadEndpoint, volumeStoreDownloadEndpoint, kbsyncB64,
                                   songDownloadDoneEndpoint);
-            cache_regenerated_kbsync(store, acc, passphrase, dbg);
             json dlOut;
             dlOut["output"]    = out.destinationPath;
             dlOut["purchased"] = false;
@@ -1796,7 +1727,7 @@ Flags per command:
   download:             -b/--bundle-id | -i/--app-id   -o/--output  --external-version-id  --purchase  --keychain-passphrase
   list-versions:        -b/--bundle-id | -i/--app-id   --purchase  --keychain-passphrase
   get-version-metadata: -b/--bundle-id | -i/--app-id   --external-version-id  --keychain-passphrase
-  kbsync:               [--dsid DSID] [--refresh]  (default: cached blob for the saved account)  --keychain-passphrase
+  kbsync:               [--dsid DSID]  (generated fresh for the saved account)  --keychain-passphrase
 )";}
 
 

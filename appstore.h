@@ -145,13 +145,6 @@ public:
                             const std::string& kbsyncB64 = "",
                             const std::string& songDownloadDoneEndpoint = "");
 
-    // When resolve_download regenerated a stale kbsync mid-flight (the download
-    // endpoint rejected the cached blob with HTTP >= 500), this holds the fresh
-    // base64 blob so the caller can cache it. Empty when no regeneration happened
-    // this call. A failed regeneration self-heals on the next run, which retries
-    // the endpoint and regenerates again — so no separate "rejected" flag.
-    const std::string& regenerated_kbsync() const { return m_regeneratedKbsync; }
-
     // When list_purchases had to fall back to the pod-less host because the
     // stored pod's hostname would not resolve, this holds the pod Apple routed
     // us to, so the caller can save it to the account (no relogin needed).
@@ -224,7 +217,6 @@ public:
 private:
     HttpClient m_http;
     bool       m_debug = false;
-    std::string m_regeneratedKbsync;     // fresh kbsync produced by a mid-resolve retry (for caching)
     std::string m_regeneratedPod;        // pod rediscovered via the pod-less list_purchases fallback
 
     // ── Store AMD state ───────────────────────────────────────────────────────
