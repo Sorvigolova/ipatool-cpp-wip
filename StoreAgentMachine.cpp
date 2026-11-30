@@ -135,6 +135,127 @@ std::unique_ptr<StoreAgentMachine> StoreAgentMachine::Create(
     return m;
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//  CreateFromAMS  (Catalina 10.15 asset set) — SCAFFOLD
+// ═══════════════════════════════════════════════════════════════════════════
+//
+//  AppleMediaServices replaces storeagent + CommerceKit + CommerceCore: it
+//  carries the ADI/FairPlay/SAP worker functions internally (local symbols,
+//  resolved by NAME via catalina_symbols.h) and dlopen()s CoreADI + CoreFP for
+//  the low-level primitives. Everything below reuses the existing Adi*/FairPlay*
+//  methods unchanged — only the entry-point addresses differ (resolved by name).
+//
+//  Phase plan:
+//    Phase 0 — images load + entry points resolve by name (this scaffold)
+//    Phase 1 — ADI: AdiStartProvisioning/End/RequestOTP  (no FairPlay init → fast)
+//    Phase 2 — FairPlay: InitializeGlobal / KBSyncData / decrypt
+//
+//  TODO before Phase 1 is green (expected sandbox iteration):
+//    * AMS has a large static-import surface (AuthKit, ProtocolBuffer, Foundation,
+//      ObjC/CF, IOKit, libSystem...). Load it, run, and add missing shims as the
+//      fault log reports them (SapShims::AddFunction) — most are no-op/zero stubs.
+//    * Hardware ID: AMS reads the MAC via IOKit (IOServiceMatching /
+//      IOServiceGetMatchingService / IORegistryEntryCreateCFProperty), NOT via
+//      CommerceCore::_get_mac_address. Shim those to hand back the real MAC
+//      (device_mac.cpp fetches it on the host).
+//    * Module init: AMS may need its __mod_init_func / ObjC +load run before the
+//      workers behave. If an entry misbehaves, run the init functions first.
+// ─────────────────────────────────────────────────────────────────────────────
+std::unique_ptr<StoreAgentMachine> StoreAgentMachine::CreateFromAMS(
+    std::vector<uint8_t> appleMediaServices,
+    std::vector<uint8_t> coreFP,
+    std::vector<uint8_t> coreFPIcxs,
+    std::vector<uint8_t> coreADI)
+{
+    auto m = std::unique_ptr<StoreAgentMachine>(new StoreAgentMachine());
+
+    // 1. Unicorn x86-64
+    UCK(uc_open(UC_ARCH_X86, UC_MODE_64, &m->uc_), "uc_open");
+
+    // 2. Map memory regions (same layout as Create)
+    for (auto [addr, size] : std::initializer_list<std::pair<uint64_t,uint64_t>>{
+        { kReturnAddr,  kPageSize    },
+        { kScratchBase, kScratchSize },
+        { kHeapBase,    kHeapSize    },
+        { kStackBase,   kStackSize   },
+    }) UCK(uc_mem_map(m->uc_, addr, size, UC_PROT_ALL), "map region");
+
+    uint8_t hlt = 0xF4;
+    UCK(uc_mem_write(m->uc_, kReturnAddr, &hlt, 1), "write HLT");
+
+    // 3. Open images. AMS takes the "agent" slot; CoreFP/CoreADI are dlopen'd
+    //    by AMS at runtime, so they get their own bases and are registered as
+    //    dylibs (not linked into the static resolver).
+    auto imgAms     = MachImage::Open("AppleMediaServices", std::move(appleMediaServices));
+    auto imgCoreFP  = MachImage::Open("CoreFP",             std::move(coreFP));
+    auto imgCoreADI = MachImage::Open("CoreADI",            std::move(coreADI));
+
+    // 4. Static-import resolver: AMS links libSystem/ObjC/CF/IOKit/... — all via
+    //    SapShims. CoreFP/CoreADI are NOT static-linked here (dlopen'd below),
+    //    so the static export table starts empty.
+    std::unordered_map<std::string, uint64_t> staticExports;
+    m->shims_ = std::make_unique<SapShims>(m->uc_, std::move(staticExports), std::move(coreFPIcxs));
+    m->shims_->SetHeap(kHeapBase, kHeapSize);
+
+    auto resolver = [&](std::string_view name) -> uint64_t {
+        return m->shims_->Resolve(name);
+    };
+
+    // 5. Relocate + load
+    imgAms   ->Relocate(kAgentBase,  resolver);
+    imgCoreFP->Relocate(kCoreFPBase, resolver);
+    imgCoreADI->Relocate(kCoreADIBase, resolver);
+    imgAms   ->Load(m->uc_);
+    imgCoreFP->Load(m->uc_);
+    imgCoreADI->Load(m->uc_);
+
+    // 6. Register the dlopen'able dylibs AMS resolves at runtime (CoreADI + CoreFP)
+    {
+        std::unordered_map<std::string, uint64_t> adiExports;
+        for (const char* n : { cat::coreadi::Worker, cat::coreadi::Second })
+            adiExports[n] = imgCoreADI->Export(n, kCoreADIBase);
+        m->shims_->RegisterDylib(kCoreADIPath, std::move(adiExports));
+
+        std::unordered_map<std::string, uint64_t> fpExports;
+        for (const char* n : { cat::corefp::Export1, cat::corefp::Export2,
+                               cat::corefp::Export3, cat::corefp::Export4,
+                               cat::corefp::Export5, cat::corefp::Export6 })
+            fpExports[n] = imgCoreFP->Export(n, kCoreFPBase);
+        m->shims_->RegisterDylib(kCoreFPPath, std::move(fpExports));
+    }
+    m->shims_->SetVirtualRoots({ kAdiVirtualRoot, kSCInfoVirtualRoot });
+
+    // 7. Resolve all entry points BY NAME from AMS (local nlist symbols). This is
+    //    what lets the existing Adi*/FairPlay* methods run unchanged on Catalina.
+    m->ADIProvisioningStart   = imgAms->Symbol(cat::ams::ADIProvisioningStart,   kAgentBase);
+    m->ADIProvisioningEnd     = imgAms->Symbol(cat::ams::ADIProvisioningEnd,     kAgentBase);
+    m->ADIOTPRequest          = imgAms->Symbol(cat::ams::ADIOTPRequest,          kAgentBase);
+    m->ADIProvisioningErase   = imgAms->Symbol(cat::ams::ADIProvisioningErase,   kAgentBase);
+    m->ADISynchronize         = imgAms->Symbol(cat::ams::ADISynchronize,         kAgentBase);
+
+    m->FairPlayInitContext      = imgAms->Symbol(cat::ams::FairPlayInitContext,      kAgentBase);
+    m->FairPlayCryptBegin       = imgAms->Symbol(cat::ams::FairPlayCryptBegin,       kAgentBase);
+    m->FairPlayDecryptOneSample = imgAms->Symbol(cat::ams::FairPlayDecryptOneSample, kAgentBase);
+    m->FairPlayCryptEndAll      = imgAms->Symbol(cat::ams::FairPlayCryptEndAll,      kAgentBase);
+    m->FairPlayKeybagSyncData   = imgAms->Symbol(cat::ams::FairPlayKeybagSyncData,   kAgentBase);
+    m->FairPlayImportKeybagData = imgAms->Symbol(cat::ams::FairPlayImportKeybagData, kAgentBase);
+
+    try { m->FairPlayDisposeStorage =
+              imgAms->Symbol(cat::ams::FairPlayDisposeStorage, kAgentBase); } catch (...) {}
+
+    // 8. Fresh host identity until ImportAdiState() replaces it (same as Create).
+    std::array<uint8_t, 16> uuid{};
+    std::random_device rd;
+    for (auto& b : uuid) b = static_cast<uint8_t>(rd());
+    uuid[6] = static_cast<uint8_t>((uuid[6] & 0x0F) | 0x40);   // RFC 4122 v4
+    uuid[8] = static_cast<uint8_t>((uuid[8] & 0x3F) | 0x80);
+    m->shims_->SetHostUUID(uuid);
+    m->hostUUID_  = uuid;
+    m->adiLoaded_ = true;
+
+    return m;
+}
+
 StoreAgentMachine::~StoreAgentMachine() {
     shims_.reset();
     if (uc_) uc_close(uc_);

@@ -1,6 +1,7 @@
 #pragma once
 #include "MachImage.h"
 #include "SapMachine.h"   // reuse SapShims
+#include "catalina_symbols.h"   // cat::ams / cat::coreadi / cat::corefp symbol names
 
 #include <array>
 #include <cstdint>
@@ -41,6 +42,18 @@ public:
         std::vector<uint8_t> coreFPIcxs,
         std::vector<uint8_t> storeAgent,
         std::vector<uint8_t> coreADI = {});
+
+    // Catalina (10.15) asset set. AppleMediaServices consolidates what the 10.9
+    // storeagent + CommerceKit + CommerceCore used to provide; it dlopen()s
+    // CoreADI and CoreFP at runtime. Entry points are resolved BY NAME from AMS
+    // (see catalina_symbols.h), so all the Adi*/FairPlay* methods below work
+    // unchanged. Hardware ID comes from IOKit inside AMS (no _get_mac_address),
+    // so pass the raw MAC to InitializeGlobal() as usual / see the IOKit shim.
+    static std::unique_ptr<StoreAgentMachine> CreateFromAMS(
+        std::vector<uint8_t> appleMediaServices,
+        std::vector<uint8_t> coreFP,
+        std::vector<uint8_t> coreFPIcxs,
+        std::vector<uint8_t> coreADI);
 
     ~StoreAgentMachine();
 
@@ -144,16 +157,20 @@ private:
     static constexpr uint64_t kStackEnd     = kStackBase + kStackSize;
     static constexpr uint64_t kPageSize     = 0x1000;
 
-    // ── entry points (hardcoded offsets from storeagent.go) ──────────────────
-    static constexpr uint64_t FairPlayInitContext      = kAgentBase + 0x0c5fc0; // _XtCqEf5X
-    static constexpr uint64_t FairPlayCryptBegin       = kAgentBase + 0x0debd0; // _NOAHabXy
-    static constexpr uint64_t FairPlayDecryptOneSample = kAgentBase + 0x0ee700; // _YHrWZQ6wU
-    static constexpr uint64_t FairPlayCryptEndAll      = kAgentBase + 0x1212d0; // _Hz73b
+    // ── entry points ─────────────────────────────────────────────────────────
+    // Instance members, not constants: defaults are the 10.9 storeagent offsets
+    // (kAgentBase + N, from storeagent.go) used by Create(). CreateFromAMS()
+    // overwrites each one by resolving the same function by name from AMS, so
+    // the Adi*/FairPlay* methods below are shared across both asset sets.
+    uint64_t FairPlayInitContext      = kAgentBase + 0x0c5fc0; // _XtCqEf5X
+    uint64_t FairPlayCryptBegin       = kAgentBase + 0x0debd0; // _NOAHabXy
+    uint64_t FairPlayDecryptOneSample = kAgentBase + 0x0ee700; // _YHrWZQ6wU
+    uint64_t FairPlayCryptEndAll      = kAgentBase + 0x1212d0; // _Hz73b
     // (ctx, dsid, 0, 1, &outPtr, &outLen) -> 0 on success
-    static constexpr uint64_t FairPlayKeybagSyncData   = kAgentBase + 0x0c93c0; // _Mt76Vq80ux
+    uint64_t FairPlayKeybagSyncData   = kAgentBase + 0x0c93c0; // _Mt76Vq80ux
     // (globalCtx, keybag, len) — FairPlay keybag import used by
     // -[ADIProvisioningOperation run] ("Imported FP keybag from machine provisioning")
-    static constexpr uint64_t FairPlayImportKeybagData = kAgentBase + 0x0d5ce0; // _lCUad
+    uint64_t FairPlayImportKeybagData = kAgentBase + 0x0d5ce0; // _lCUad
 
     // ADI wrappers (storeagent 10.9, Pisa-215.1), all return int32 status:
     //   start (u64 dsid, u8* spim, u32 len, u8** cpim, u32* cpimLen, u32* session)
@@ -162,11 +179,11 @@ private:
     //   erase (u64 dsid)
     //   sync  (u64 dsid, u8* sim, u32 len, u8** machineId, u32* len,
     //          u8** clientData, u32* len)  — 7th argument on the stack
-    static constexpr uint64_t ADIProvisioningStart = kAgentBase + 0x1a8cf0; // _rsegvyrt87
-    static constexpr uint64_t ADIProvisioningEnd   = kAgentBase + 0x1a9880; // _uv5t6nhkui
-    static constexpr uint64_t ADIOTPRequest        = kAgentBase + 0x1aa100; // _qi864985u0
-    static constexpr uint64_t ADIProvisioningErase = kAgentBase + 0x1aed40; // _p435tmhbla
-    static constexpr uint64_t ADISynchronize       = kAgentBase + 0x1ab240; // _tn46gtiuhw
+    uint64_t ADIProvisioningStart = kAgentBase + 0x1a8cf0; // _rsegvyrt87
+    uint64_t ADIProvisioningEnd   = kAgentBase + 0x1a9880; // _uv5t6nhkui
+    uint64_t ADIOTPRequest        = kAgentBase + 0x1aa100; // _qi864985u0
+    uint64_t ADIProvisioningErase = kAgentBase + 0x1aed40; // _p435tmhbla
+    uint64_t ADISynchronize       = kAgentBase + 0x1ab240; // _tn46gtiuhw
     // Host-side slot for syncState inside the virtual-file map (not under a
     // virtual root, so guest code never sees it).
     static constexpr const char* kSyncStatePath = "/ipatool/adi-sync-state";
@@ -174,6 +191,10 @@ private:
     // dlopen() path storeagent uses for CoreADI (plain string at 0x10021b310)
     static constexpr const char* kCoreADIPath =
         "/System/Library/PrivateFrameworks/CoreADI.framework/CoreADI";
+    // dlopen() path AMS uses for CoreFP (AMS loads CoreFP dynamically too, unlike
+    // the Mavericks setup where CoreFP was a statically-linked image).
+    static constexpr const char* kCoreFPPath =
+        "/System/Library/PrivateFrameworks/CoreFP.framework/CoreFP";
     // Directory trees guest code may create files in (virtual FS roots):
     // CoreADI's adi.pb and FairPlay's keybag store (SC Info.sidb/.sidd/.sidn),
     // which ImportKeyBag() writes after provisioning.
