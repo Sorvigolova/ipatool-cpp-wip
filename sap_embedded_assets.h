@@ -9,12 +9,6 @@ extern "C" {
     // CoreFP (~29 MB)
     extern const uint8_t _binary_CoreFP_start[];
     extern const uint8_t _binary_CoreFP_end[];
-    // CommerceCore (~200 KB)
-    extern const uint8_t _binary_CommerceCore_start[];
-    extern const uint8_t _binary_CommerceCore_end[];
-    // CommerceKit (~3 MB)
-    extern const uint8_t _binary_CommerceKit_start[];
-    extern const uint8_t _binary_CommerceKit_end[];
     // CoreFP.icxs (~5 MB) — dots → underscores in symbol name
     extern const uint8_t _binary_CoreFP_icxs_start[];
     extern const uint8_t _binary_CoreFP_icxs_end[];
@@ -31,8 +25,6 @@ extern "C" {
 struct EmbeddedAsset { const uint8_t* data; size_t size; };
 
 inline EmbeddedAsset embedded_CoreFP()       { return {_binary_CoreFP_start,       (size_t)(_binary_CoreFP_end       - _binary_CoreFP_start      )}; }
-inline EmbeddedAsset embedded_CommerceCore() { return {_binary_CommerceCore_start, (size_t)(_binary_CommerceCore_end - _binary_CommerceCore_start )}; }
-inline EmbeddedAsset embedded_CommerceKit()  { return {_binary_CommerceKit_start,  (size_t)(_binary_CommerceKit_end  - _binary_CommerceKit_start  )}; }
 inline EmbeddedAsset embedded_CoreFP_icxs() { return {_binary_CoreFP_icxs_start,  (size_t)(_binary_CoreFP_icxs_end  - _binary_CoreFP_icxs_start  )}; }
 inline EmbeddedAsset embedded_CoreADI()     { return {_binary_CoreADI_start,      (size_t)(_binary_CoreADI_end      - _binary_CoreADI_start      )}; }
 inline EmbeddedAsset embedded_AppleMediaServices() { return {_binary_AppleMediaServices_start, (size_t)(_binary_AppleMediaServices_end - _binary_AppleMediaServices_start)}; }

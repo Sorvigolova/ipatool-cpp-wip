@@ -3,6 +3,7 @@
 #include <unicorn/unicorn.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -1075,22 +1076,24 @@ void SapShims::RegisterFileServices() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  SapMachine::Create
+//  SapMachine::CreateFromAMS  (Catalina 10.15 asset set)
 // ═══════════════════════════════════════════════════════════════════════════
-
-std::unique_ptr<SapMachine> SapMachine::Create(
+//
+//  AppleMediaServices is the agent: it carries the four SAP workers internally
+//  (local symbols, resolved by name) and dlopen()s CoreADI + CoreFP. Mirrors
+//  StoreAgentMachine::CreateFromAMS — same images, bases and shim wiring — so
+//  Initialize/Exchange/Sign/Teardown run unchanged against Catalina assets.
+std::unique_ptr<SapMachine> SapMachine::CreateFromAMS(
+    std::vector<uint8_t> appleMediaServices,
     std::vector<uint8_t> coreFP,
-    std::vector<uint8_t> commerceCore,
-    std::vector<uint8_t> commerceKit,
     std::vector<uint8_t> coreFPIcxs,
+    std::vector<uint8_t> coreADI,
     std::vector<uint8_t> hardwareID)
 {
     auto m = std::unique_ptr<SapMachine>(new SapMachine());
 
-    // 1. Open Unicorn x86-64
     UC_CHECK(uc_open(UC_ARCH_X86, UC_MODE_64, &m->uc_), "uc_open");
 
-    // 2. Map fixed regions (same layout as machine.go)
     for (auto [addr, size] : std::initializer_list<std::pair<uint64_t,uint64_t>>{
         { kReturnAddr,  kPageSize    },
         { kScratchBase, kScratchSize },
@@ -1098,54 +1101,65 @@ std::unique_ptr<SapMachine> SapMachine::Create(
         { kStackBase,   kStackSize   },
     }) UC_CHECK(uc_mem_map(m->uc_, addr, size, UC_PROT_ALL), "uc_mem_map region");
 
-    // HLT at returnAddress — acts as stop sentinel
     uint8_t hlt = 0xF4;
     UC_CHECK(uc_mem_write(m->uc_, kReturnAddr, &hlt, 1), "write HLT");
 
-    // 3. Parse images
-    auto imgCoreFP       = MachImage::Open("CoreFP",       std::move(coreFP));
-    auto imgCommerceCore = MachImage::Open("CommerceCore", std::move(commerceCore));
-    auto imgCommerceKit  = MachImage::Open("CommerceKit",  std::move(commerceKit));
+    // AMS takes the agent slot; CoreFP/CoreADI are dlopen'd by AMS at runtime.
+    auto imgAms     = MachImage::Open("AppleMediaServices", std::move(appleMediaServices));
+    auto imgCoreFP  = MachImage::Open("CoreFP",             std::move(coreFP));
+    auto imgCoreADI = MachImage::Open("CoreADI",            std::move(coreADI));
 
-    // 4. Collect CoreFP real exports (the 6 obfuscated names + get_mac_address)
+    // CoreFP's 6 primitives go in coreExports_: dlopen(CoreFP) returns a sentinel
+    // handle, so dlsym resolves them through the coreExports fallback (not a dylib).
     static const char* kCoreFPExportNames[] = {
         "_WIn9UJ86JKdV4dM", "_X46O5IeS",    "_YlCJ3lg",
         "_dku592fbFAj",     "_fdjkDSAFjklaf2s", "_lxpgvVMLd0S7uRl",
     };
-    std::unordered_map<std::string, uint64_t> coreFPExports;
-    for (const char* n : kCoreFPExportNames) {
-        try { coreFPExports[n] = imgCoreFP->Export(n, kCoreFPBase); } catch (...) {}
-    }
-    try { coreFPExports["_get_mac_address"] = imgCommerceCore->Export("_get_mac_address", kCommerceBase); }
-    catch (...) {}
+    std::unordered_map<std::string, uint64_t> coreExports;
+    for (const char* n : kCoreFPExportNames)
+        try { coreExports[n] = imgCoreFP->Export(n, kCoreFPBase); } catch (...) {}
 
-    // 5. Create shims — pass hardwareID so _get_mac_address shim returns correct MAC
-    // (extracted from coreFPExports indirectly via the config passed to Create)
-    // We extract it from the resolver closure capture below after shims init.
-    m->shims_ = std::make_unique<SapShims>(m->uc_, std::move(coreFPExports), std::move(coreFPIcxs));
+    // hardwareID → _get_mac_address shim (no CommerceCore on this path).
+    m->shims_ = std::make_unique<SapShims>(m->uc_, std::move(coreExports),
+                                           std::move(coreFPIcxs), std::move(hardwareID));
     m->shims_->SetHeap(kHeapBase, kHeapSize);
 
-    // 6. Resolver: shims first, then cross-image
     auto resolver = [&](std::string_view name) -> uint64_t {
         return m->shims_->Resolve(name);
     };
 
-    // 7. Relocate all images
-    imgCoreFP      ->Relocate(kCoreFPBase,   resolver);
-    imgCommerceCore->Relocate(kCommerceBase, resolver);
-    imgCommerceKit ->Relocate(kKitBase,      resolver);
+    imgAms   ->Relocate(kAgentBase,   resolver);
+    imgCoreFP->Relocate(kCoreFPBase,  resolver);
+    imgCoreADI->Relocate(kCoreADIBase, resolver);
+    imgAms   ->Load(m->uc_);
+    imgCoreFP->Load(m->uc_);
+    imgCoreADI->Load(m->uc_);
 
-    // 8. Load into Unicorn memory
-    imgCoreFP      ->Load(m->uc_);
-    imgCommerceCore->Load(m->uc_);
-    imgCommerceKit ->Load(m->uc_);
+    // Register CoreADI as a dlopen'able dylib (real handle; CoreFP stays sentinel).
+    {
+        std::unordered_map<std::string, uint64_t> adiExports;
+        for (const char* n : { "_cvu8io98wun", "_vdfut768ig" })
+            try { adiExports[n] = imgCoreADI->Export(n, kCoreADIBase); } catch (...) {}
+        m->shims_->RegisterDylib(
+            "/System/Library/PrivateFrameworks/CoreADI.framework/CoreADI",
+            std::move(adiExports));
+    }
+    m->shims_->SetVirtualRoots({ "/Users/Shared/adi", "/Users/Shared/SC Info" });
 
-    // 9. Resolve CommerceKit entry points
-    m->entry_.FairPlaySAPInit        = imgCommerceKit->Export("_cp2g1b9ro",   kKitBase);
-    m->entry_.FairPlaySAPExchange    = imgCommerceKit->Export("_Mib5yocT",    kKitBase);
-    m->entry_.FairPlaySAPSign        = imgCommerceKit->Export("_Fc3vhtJDvr",  kKitBase);
-    m->entry_.FairPlaySAPTeardown    = imgCommerceKit->Export("_IPaI1oem5iL", kKitBase);
-    m->entry_.FairPlayDisposeStorage = imgCommerceKit->Export("_jEHf8Xzsv8K", kKitBase);
+    // SAP entry points — resolved BY NAME from AMS (local symbols).
+    m->entry_.FairPlaySAPInit        = imgAms->Export("_cp2g1b9ro",   kAgentBase);
+    m->entry_.FairPlaySAPExchange    = imgAms->Export("_Mib5yocT",    kAgentBase);
+    m->entry_.FairPlaySAPSign        = imgAms->Export("_Fc3vhtJDvr",  kAgentBase);
+    m->entry_.FairPlaySAPTeardown    = imgAms->Export("_IPaI1oem5iL", kAgentBase);
+    m->entry_.FairPlayDisposeStorage = imgAms->Export("_jEHf8Xzsv8K", kAgentBase);
+
+    // Fresh host identity (RFC 4122 v4).
+    std::array<uint8_t, 16> uuid{};
+    std::random_device rd;
+    for (auto& b : uuid) b = static_cast<uint8_t>(rd());
+    uuid[6] = static_cast<uint8_t>((uuid[6] & 0x0F) | 0x40);
+    uuid[8] = static_cast<uint8_t>((uuid[8] & 0x3F) | 0x80);
+    m->shims_->SetHostUUID(uuid);
 
     return m;
 }

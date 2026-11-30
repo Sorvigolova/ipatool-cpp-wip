@@ -211,11 +211,11 @@ private:
 //  SapMachine
 //
 //  Complete emulated runtime for Apple's SAP (Secure Action Protocol).
-//  Loads CoreFP + CommerceCore + CommerceKit into Unicorn x86-64, wires the
-//  shim layer, and exposes the four SAP operations.
+//  Loads AppleMediaServices (agent) + CoreFP + CoreADI into Unicorn x86-64,
+//  wires the shim layer, and exposes the four SAP operations.
 //
 //  Typical usage:
-//      auto m = SapMachine::Create(coreFP, commerceCore, commerceKit, icxs);
+//      auto m = SapMachine::CreateFromAMS(ams, coreFP, icxs, coreADI);
 //      uint64_t ctx = m->Initialize(hardwareID);
 //      auto [req, state] = m->Exchange(version, hardwareID, ctx, cert);
 //      // state must be 1 after first exchange, 0 after second
@@ -225,12 +225,16 @@ private:
 // ─────────────────────────────────────────────────────────────────────────────
 class SapMachine {
 public:
-    static std::unique_ptr<SapMachine> Create(
+    // Catalina asset set. AppleMediaServices carries the four SAP workers as local
+    // symbols (resolved BY NAME, see catalina_symbols.h) and dlopen()s CoreADI +
+    // CoreFP — the same agent CreateFromAMS uses for kbsync/FairPlay. Replaces the
+    // CommerceKit-based Create() above. hardwareID feeds the _get_mac_address shim.
+    static std::unique_ptr<SapMachine> CreateFromAMS(
+        std::vector<uint8_t> appleMediaServices,
         std::vector<uint8_t> coreFP,
-        std::vector<uint8_t> commerceCore,
-        std::vector<uint8_t> commerceKit,
         std::vector<uint8_t> coreFPIcxs,
-        std::vector<uint8_t> hardwareID = {}); // used for _get_mac_address shim
+        std::vector<uint8_t> coreADI,
+        std::vector<uint8_t> hardwareID = {});
 
     ~SapMachine();
 
@@ -252,6 +256,8 @@ private:
     static constexpr uint64_t kCoreFPBase  = 0x0000100000000000ULL;
     static constexpr uint64_t kCommerceBase= 0x0000100040000000ULL;
     static constexpr uint64_t kKitBase     = 0x0000100080000000ULL;
+    static constexpr uint64_t kAgentBase   = 0x00001000c0000000ULL; // AppleMediaServices
+    static constexpr uint64_t kCoreADIBase = 0x0000100100000000ULL; // CoreADI (dlopen'd by AMS)
     static constexpr uint64_t kScratchBase = 0x0000300000000000ULL;
     static constexpr uint64_t kScratchSize = uint64_t(32) << 20; // 32 MB
     static constexpr uint64_t kHeapBase    = 0x0000400000000000ULL;

@@ -29,8 +29,8 @@ struct ISapHttpClient {
 //      cfg.version        = 200;
 //      cfg.hardwareID     = SapSigner::LocalHardwareID();
 //
-//      auto signer = SapSigner::Create(cfg, coreFP, commerceCore,
-//                                      commerceKit, coreFPIcxs);
+//      auto signer = SapSigner::Create(cfg, appleMediaServices, coreFP,
+//                                      coreFPIcxs, coreADI);
 //
 //      // For each authenticate POST:
 //      std::string sig = signer->SignBase64(plistBody);
@@ -51,10 +51,10 @@ public:
     // httpClient == nullptr → uses SapCurlHttpClient (libcurl, all platforms).
     static std::unique_ptr<SapSigner> Create(
         const Config&        config,
+        std::vector<uint8_t> appleMediaServices,
         std::vector<uint8_t> coreFP,
-        std::vector<uint8_t> commerceCore,
-        std::vector<uint8_t> commerceKit,
         std::vector<uint8_t> coreFPIcxs,
+        std::vector<uint8_t> coreADI,
         ISapHttpClient*      httpClient = nullptr
     );
 

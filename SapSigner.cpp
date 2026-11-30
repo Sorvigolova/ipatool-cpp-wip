@@ -390,10 +390,10 @@ static std::vector<uint8_t> ExchangeSetup(ISapHttpClient& http,
 
 std::unique_ptr<SapSigner> SapSigner::Create(
     const Config&        config,
+    std::vector<uint8_t> appleMediaServices,
     std::vector<uint8_t> coreFP,
-    std::vector<uint8_t> commerceCore,
-    std::vector<uint8_t> commerceKit,
     std::vector<uint8_t> coreFPIcxs,
+    std::vector<uint8_t> coreADI,
     ISapHttpClient*      httpClient)
 {
     // Validate config
@@ -413,10 +413,10 @@ std::unique_ptr<SapSigner> SapSigner::Create(
         httpClient = ownedHttp.get();
     }
 
-    // 1. Start the emulated Apple SAP runtime
-    auto machine = SapMachine::Create(std::move(coreFP), std::move(commerceCore),
-                                       std::move(commerceKit), std::move(coreFPIcxs),
-                                       config.hardwareID); // _get_mac_address shim
+    // 1. Start the emulated Apple SAP runtime (Catalina AppleMediaServices agent)
+    auto machine = SapMachine::CreateFromAMS(std::move(appleMediaServices), std::move(coreFP),
+                                             std::move(coreFPIcxs), std::move(coreADI),
+                                             config.hardwareID); // _get_mac_address shim
 
     // 2. Initialize SAP context
     uint64_t ctx = machine->Initialize(config.hardwareID);

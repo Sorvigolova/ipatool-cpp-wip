@@ -788,7 +788,7 @@ endif()
 # Windows: .rc RCDATA (already handled above)
 # Fallback (any platform): load from sap_assets/ directory at runtime
 
-set(_SAP_ASSETS CoreFP CommerceCore CommerceKit "CoreFP.icxs" CoreADI AppleMediaServices)
+set(_SAP_ASSETS CoreFP "CoreFP.icxs" CoreADI AppleMediaServices)
 
 if(NOT WIN32)
     if(APPLE)

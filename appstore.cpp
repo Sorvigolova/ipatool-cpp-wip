@@ -410,8 +410,6 @@ static std::vector<uint8_t> load_sap_asset(const char* name) {
     // Linux/macOS: symbols injected by objcopy --input binary
     struct { const char* name; const uint8_t* start; const uint8_t* end; } kEmbed[] = {
         { "CoreFP",       _binary_CoreFP_start,       _binary_CoreFP_end       },
-        { "CommerceCore", _binary_CommerceCore_start, _binary_CommerceCore_end },
-        { "CommerceKit",  _binary_CommerceKit_start,  _binary_CommerceKit_end  },
         { "CoreFP.icxs",  _binary_CoreFP_icxs_start,  _binary_CoreFP_icxs_end  },
         { "CoreADI",      _binary_CoreADI_start,      _binary_CoreADI_end      },
         { "AppleMediaServices", _binary_AppleMediaServices_start, _binary_AppleMediaServices_end },
@@ -424,8 +422,6 @@ static std::vector<uint8_t> load_sap_asset(const char* name) {
     // Windows: RCDATA resources compiled in via sap_resources.rc
     static const struct { const char* name; int id; } kMap[] = {
         { "CoreFP",       IDR_SAP_COREFP       },
-        { "CommerceCore", IDR_SAP_COMMERCECORE  },
-        { "CommerceKit",  IDR_SAP_COMMERCEKIT   },
         { "CoreFP.icxs",  IDR_SAP_COREFP_ICXS  },
         { "CoreADI",      IDR_SAP_COREADI       },
         { "AppleMediaServices", IDR_SAP_APPLEMEDIASERVICES },
@@ -750,10 +746,10 @@ Account AppStore::login(const std::string& email,
 
         signer = SapSigner::Create(
             sapCfg,
+            load_sap_asset("AppleMediaServices"),
             load_sap_asset("CoreFP"),
-            load_sap_asset("CommerceCore"),
-            load_sap_asset("CommerceKit"),
-            load_sap_asset("CoreFP.icxs")
+            load_sap_asset("CoreFP.icxs"),
+            load_sap_asset("CoreADI")
         );
     } catch (const std::exception& e) {
         throw IpaError(std::string("failed to initialize SAP signer: ") + e.what());
