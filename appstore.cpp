@@ -1,7 +1,7 @@
 #include "appstore.h"
 #include "SapSigner.h"   // SAP signing (v2.4.0+) + SapBase64
 #include "device_mac.h"  // device MAC / GUID
-#include "StoreAgentMachine.h"
+#include "CryptoEngine.h"
 #include "plist.h"       // PlistValue / encode_plist_xml / decode_plist / base64_*
 #include "sha2.h"        // sha2::digest — GSA identity LU
 #include "protect.h"     // SecureString — in-memory PET/token protection
@@ -1165,7 +1165,7 @@ AppStore::DownloadOutput AppStore::download(const Account& acc,
             if (m_debug)
                 fprintf(stderr, "[DEBUG] macOS pkg encrypted, dpInfo=%zu bytes\n", dpInfo.size());
             auto hardwareID = SapSigner::LocalHardwareID();
-            auto machine = StoreAgentMachine::CreateFromAMS(
+            auto machine = CryptoEngine::CreateFromAMS(
                 load_binary_asset("AppleMediaServices"),
                 load_binary_asset("CoreFP"),
                 load_binary_asset("CoreFP.icxs"),
@@ -1180,7 +1180,7 @@ AppStore::DownloadOutput AppStore::download(const Account& acc,
                 std::ofstream dst_f(ipt::fs_path(decTmp), std::ios::binary | std::ios::trunc);
                 if (!src_f) throw IpaError("cannot open encrypted pkg");
                 if (!dst_f) throw IpaError("cannot open decrypted pkg output");
-                std::vector<uint8_t> buf(StoreAgentMachine::kChunkSize);
+                std::vector<uint8_t> buf(CryptoEngine::kChunkSize);
                 while (true) {
                     src_f.read(reinterpret_cast<char*>(buf.data()), buf.size());
                     std::streamsize n = src_f.gcount();
@@ -1814,7 +1814,7 @@ std::vector<uint8_t> AppStore::generate_kbsync(uint64_t dsid) {
     // resolved by name in CreateFromAMS). All four assets must come from the same
     // Catalina set — mixing versions (e.g. a Mavericks agent with Catalina
     // CoreFP/icxs) is a cross-version mismatch and fails GlobalInit with -42408.
-    auto machine = StoreAgentMachine::CreateFromAMS(
+    auto machine = CryptoEngine::CreateFromAMS(
         load_binary_asset("AppleMediaServices"),
         load_binary_asset("CoreFP"),
         load_binary_asset("CoreFP.icxs"),
@@ -1933,12 +1933,12 @@ void AppStore::init_store_adi(const std::string& cookieFile) {
     });
 }
 
-StoreAgentMachine& AppStore::adi_machine() {
-    if (m_adi) return *m_adi;
+CryptoEngine& AppStore::engine() {
+    if (m_engine) return *m_engine;
 
     auto t0 = std::chrono::steady_clock::now();
     prov_log("starting AppleMediaServices + CoreADI emulator (FairPlay init is deferred until needed)...");
-    m_adi = StoreAgentMachine::CreateFromAMS(
+    m_engine = CryptoEngine::CreateFromAMS(
         load_binary_asset("AppleMediaServices"),
         load_binary_asset("CoreFP"),
         load_binary_asset("CoreFP.icxs"),
@@ -1951,7 +1951,7 @@ StoreAgentMachine& AppStore::adi_machine() {
             std::vector<uint8_t> st((std::istreambuf_iterator<char>(in)),
                                      std::istreambuf_iterator<char>());
             try {
-                m_adi->ImportAdiState(st);
+                m_engine->ImportAdiState(st);
                 prov_log("loaded ADI state (" + std::to_string(st.size()) + " bytes)");
             } catch (const std::exception& e) {
                 prov_log(std::string("ignoring unreadable ADI state: ") + e.what());
@@ -1968,14 +1968,14 @@ StoreAgentMachine& AppStore::adi_machine() {
     // Escape hatch / A-B test: the old behaviour (FairPlay init at creation).
     if (const char* e = std::getenv("IPATOOL_ADI_EAGER_FP"); e && *e && *e != '0')
         adi_fp_ctx();
-    return *m_adi;
+    return *m_engine;
 }
 
 uint32_t AppStore::adi_fp_ctx() {
-    auto& m = adi_machine();
+    auto& m = engine();
     if (m_adiCtx) return m_adiCtx;
 
-    // The ADI state (SC Info keybag) was imported in adi_machine(), i.e. before
+    // The ADI state (SC Info keybag) was imported in engine(), i.e. before
     // this point — FairPlay's global init reads that keybag.
     auto t0 = std::chrono::steady_clock::now();
     prov_log("FairPlay global init (needed for kbsync / keybag import; can take ~20 s)...");
@@ -1988,8 +1988,8 @@ uint32_t AppStore::adi_fp_ctx() {
 }
 
 void AppStore::adi_save() {
-    if (!m_adi || m_adiStatePath.empty()) return;
-    auto st = m_adi->ExportAdiState();
+    if (!m_engine || m_adiStatePath.empty()) return;
+    auto st = m_engine->ExportAdiState();
     std::ofstream out(ipt::fs_path(m_adiStatePath), std::ios::binary | std::ios::trunc);
     if (!out) { prov_log("WARNING: cannot write ADI state to " + m_adiStatePath); return; }
     out.write(reinterpret_cast<const char*>(st.data()), static_cast<std::streamsize>(st.size()));
@@ -2021,13 +2021,13 @@ void AppStore::prov_add_md(std::map<std::string, std::string>& hdrs, uint64_t ds
                            const char* label) {
     // Lazy start: with no saved state and no provisioning done in this run
     // nothing can be provisioned, so don't pay for the FairPlay init yet.
-    if (!m_adi && !m_adiStateExisted) {
+    if (!m_engine && !m_adiStateExisted) {
         prov_log(std::string(label) + ": DSID " + dsid_str(dsid) +
                  " not provisioned (no ADI state yet) -> no MD headers");
         return;
     }
     try {
-        auto& m = adi_machine();
+        auto& m = engine();
         int32_t st = 0;
         auto otp = m.AdiRequestOTP(dsid, &st);
         if (!otp) {
@@ -2074,7 +2074,7 @@ bool AppStore::prov_handle(const char* label, const HttpResponse& res, uint64_t 
              (data.empty() ? "" : ", data " + std::to_string(data.size()) + " chars"));
 
     try {
-        auto& m = adi_machine();
+        auto& m = engine();
 
         if (action == "RP") {   // Restart Provisioning
             int32_t st = m.AdiErase(dsid);
@@ -3595,13 +3595,13 @@ AnisetteData AppStore::gsa_anisette() {
     gsa_load_identity();
 
     int32_t st = 0;
-    auto     otp   = adi_machine().AdiRequestOTP(kGsaMachineDSID, &st);
-    uint64_t rinfo = adi_machine().AdiGetIDMSRouting(kGsaMachineDSID);  // source of truth: adi.pb
+    auto     otp   = engine().AdiRequestOTP(kGsaMachineDSID, &st);
+    uint64_t rinfo = engine().AdiGetIDMSRouting(kGsaMachineDSID);  // source of truth: adi.pb
     if (rinfo == 0) rinfo = m_gsaRinfo;         // session fallback if adi.pb lacks it
     if (!otp || rinfo == 0) {                   // unprovisioned, or RINFO missing from adi.pb
         gsa_provision_machine(kGsaMachineDSID);
-        otp   = adi_machine().AdiRequestOTP(kGsaMachineDSID, &st);
-        rinfo = adi_machine().AdiGetIDMSRouting(kGsaMachineDSID);
+        otp   = engine().AdiRequestOTP(kGsaMachineDSID, &st);
+        rinfo = engine().AdiGetIDMSRouting(kGsaMachineDSID);
     }
     if (!otp)
         throw IpaError("GSA anisette: OTP unavailable (status " + std::to_string(st) + ")");
@@ -3643,7 +3643,7 @@ void AppStore::gsa_provision_machine(uint64_t dsid) {
     if (spim.empty()) throw IpaError("GSA provisioning: missing spim");
 
     // ADI consumes spim, produces cpim + a session handle
-    auto sr = adi_machine().AdiStartProvisioning(dsid, spim);
+    auto sr = engine().AdiStartProvisioning(dsid, spim);
 
     // finish {cpim} → ptm + tk + RINFO
     PlistDict finReq;
@@ -3669,10 +3669,10 @@ void AppStore::gsa_provision_machine(uint64_t dsid) {
     catch (...) { m_gsaRinfo = 0; }
     if (m_gsaRinfo == 0) throw IpaError("GSA provisioning: bad routing info");
 
-    adi_machine().AdiEndProvisioning(sr.session, ptm, tk);
+    engine().AdiEndProvisioning(sr.session, ptm, tk);
 
     // Hand RINFO to CoreADI so it persists inside adi.pb (Catalina GSA path).
-    int32_t rset = adi_machine().AdiSetIDMSRouting(dsid, m_gsaRinfo);
+    int32_t rset = engine().AdiSetIDMSRouting(dsid, m_gsaRinfo);
     prov_log("GSA RINFO set in CoreADI (status=" + std::to_string(rset) + ")");
 
     adi_save();            // persist the ADI state — now carries DSID -2 + RINFO

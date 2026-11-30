@@ -41,7 +41,7 @@ ipatool-cpp protects your Apple ID credentials using machine-bound encryption �
 - Plaintext exists only for microseconds during HTTP requests, then is wiped
 
 **Device identity:**
-- Every request carries a GUID derived from the machine's real physical MAC address (`device_mac.cpp`); the SAP / StoreAgent emulation is seeded with the same bytes
+- Every request carries a GUID derived from the machine's real physical MAC address (`device_mac.cpp`); the crypto-engine emulation is seeded with the same bytes
 - Placeholder / virtual MACs (all-zero, `02:00:00:00:00:00`, broadcast, multicast, `AA:BB:CC:DD:EE:FF`) are rejected so signing stays consistent — see notes on macOS below
 - Grand Slam (GSA) sign-in presents a local software-anisette machine (emulated CoreADI, no `anisette.exe` or public server). In your Apple ID device list it appears as a **Mac Pro** (`MacPro3,1`, macOS 10.12.6) — a deliberately recognizable placeholder model, not your real hardware. The serial is generated, not your device's.
 
@@ -394,7 +394,7 @@ Downloads an app as an `.ipa` (iOS) or decrypted `.pkg` (macOS).
 - Output filename format: `{bundleDisplayName} {version}.ipa` (or `.pkg` for macOS) — a space before the version, matching iTunes. The name is the `bundleDisplayName` from the download response (numeric App Store ID is not part of it); with an explicit `-o FILE` the path is used verbatim, no extension added
 - Resumable — re-running the same command continues an interrupted download
 - The finished file is verified against the store's `md5`. A mismatch (only possible on a fully received transfer — partial transfers resume instead) discards the file and re-downloads it once from scratch; if it still fails, the command aborts and leaves no corrupt `.tmp` behind. On a match the download is reported back to Apple (`songDownloadDone`), as iTunes/Configurator does — best-effort, never fails the download
-- iOS IPAs are patched to iTunes format (`iTunesMetadata.plist`, `iTunesArtwork`, sinf DRM token injected into `SC_Info/`); encrypted macOS `.pkg` files are decrypted via the StoreAgent sandbox
+- iOS IPAs are patched to iTunes format (`iTunesMetadata.plist`, `iTunesArtwork`, sinf DRM token injected into `SC_Info/`); encrypted macOS `.pkg` files are decrypted via the crypto-engine sandbox
 
 #### `list-versions`
 ```
@@ -523,8 +523,8 @@ On Windows these are in `%USERPROFILE%\.ipatool\`. The account file is always en
 
 **FairPlay emulation (Unicorn x86-64)**
 - `SapSigner.cpp/.h` — SAP action-signature signer (init/exchange/sign), `SapBase64`, `LocalHardwareID`
-- `SapMachine.cpp/.h` — Unicorn runtime for `CoreFP`/`CommerceCore`/`CommerceKit` and the syscall/library shims (`SapShims`)
-- `StoreAgentMachine.cpp/.h` — Unicorn runtime for `storeagent`: `FairPlayGlobalContextInit`, `.pkg` chunk decryption, and `FairPlayKBSyncDataWithDSID` (kbsync)
+- `ShimRuntime.cpp/.h` — the shared Unicorn shim layer (`SapShims`): syscall/libSystem/CF/IOKit imports, heap, virtual FS and dlopen for the emulated Apple dylibs
+- `CryptoEngine.cpp/.h` — the one emulator (AppleMediaServices agent + CoreFP + CoreADI), exposing both domains: FairPlay (SAP signing, kbsync, keybag import, `.pkg` decrypt) and ADI/anisette (OTP, provisioning, IDMS routing)
 - `MachImage.cpp/.h` — Mach-O 64 loader/relocator (segments, binds, rebases) for the sandbox
 - `binary_embedded_assets.h` — accessor for the Apple dylibs embedded via objcopy (Linux/ELF)
 - `binary_resources.h` — resource IDs for the Apple dylibs embedded as Windows RC data

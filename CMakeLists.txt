@@ -744,9 +744,9 @@ add_executable(ipatool
     gsa.cpp
     # SAP signing (v2.4.0+): Unicorn-based Apple dylib emulator
     MachImage.cpp
-    SapMachine.cpp
+    ShimRuntime.cpp
     SapSigner.cpp
-    StoreAgentMachine.cpp
+    CryptoEngine.cpp
     # Windows resources (binary assets embedded in EXE)
     $<$<PLATFORM_ID:Windows>:binary_resources.rc>
     # Headers
@@ -763,9 +763,9 @@ add_executable(ipatool
     gsa.h
     apple_ca.h
     MachImage.h
-    SapMachine.h
+    ShimRuntime.h
     SapSigner.h
-    StoreAgentMachine.h
+    CryptoEngine.h
     # Misc / support headers
     compat_format.h
     path_utf8.h

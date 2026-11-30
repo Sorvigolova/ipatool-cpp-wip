@@ -1,6 +1,6 @@
 #pragma once
 #include "MachImage.h"
-#include "SapMachine.h"   // reuse SapShims
+#include "ShimRuntime.h"   // reuse SapShims
 #include "catalina_symbols.h"   // cat::ams / cat::coreadi / cat::corefp symbol names
 
 #include <array>
@@ -15,7 +15,7 @@ struct uc_struct;
 typedef struct uc_struct uc_engine;
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  StoreAgentMachine
+//  CryptoEngine
 //
 //  Runs the Catalina (10.15) AppleMediaServices FairPlay/ADI agent under Unicorn
 //  x86-64 — with CoreADI + CoreFP dlopen()'d — to produce the kbsync keybag blob,
@@ -23,26 +23,29 @@ typedef struct uc_struct uc_engine;
 //  Entry points are resolved by name (see catalina_symbols.h).
 //
 //  Usage:
-//      auto sa = StoreAgentMachine::CreateFromAMS(appleMediaServices, coreFP,
+//      auto sa = CryptoEngine::CreateFromAMS(appleMediaServices, coreFP,
 //                                                 coreFPIcxs, coreADI);
 //      auto globalCtx = sa->InitializeGlobal(hardwareID);  // raw MAC bytes
 //      auto cryptRef   = sa->InitializeSession(globalCtx, dpInfo);
 //      sa->DecryptChunk(cryptRef, data);   // in-place, 32 KB at a time
 //      sa->CloseSession(cryptRef);
 // ─────────────────────────────────────────────────────────────────────────────
-class StoreAgentMachine {
+class CryptoEngine {
 public:
     // Catalina (10.15) asset set — the only factory. AppleMediaServices is the
-    // FairPlay/ADI agent: it dlopen()s CoreADI and CoreFP at runtime and carries
-    // the ADI/FairPlay workers as local symbols, resolved BY NAME (see
+    // agent: it dlopen()s CoreADI and CoreFP at runtime and carries the
+    // FairPlay/ADI/SAP workers as local symbols, resolved BY NAME (see
     // catalina_symbols.h). Pass the raw MAC to InitializeGlobal() as usual.
-    static std::unique_ptr<StoreAgentMachine> CreateFromAMS(
+    // hardwareID feeds the _get_mac_address shim (only the SAP path needs it;
+    // FairPlay/ADI pass the MAC explicitly, so it defaults to empty there).
+    static std::unique_ptr<CryptoEngine> CreateFromAMS(
         std::vector<uint8_t> appleMediaServices,
         std::vector<uint8_t> coreFP,
         std::vector<uint8_t> coreFPIcxs,
-        std::vector<uint8_t> coreADI);
+        std::vector<uint8_t> coreADI,
+        std::vector<uint8_t> hardwareID = {});
 
-    ~StoreAgentMachine();
+    ~CryptoEngine();
 
     // Step 1: initialize global context with raw hardware ID bytes.
     // Returns a uint32 context handle.
@@ -63,6 +66,24 @@ public:
     // storeagent function behind -[… _kbSyncDataWithDSID:]. Takes the context
     // from InitializeGlobal(); no keybag in "SC Info" is needed.
     std::vector<uint8_t> KBSyncData(uint32_t globalCtx, uint64_t dsid);
+
+    // ── SAP signing (FairPlay domain) ─────────────────────────────────────────
+    // Secure Association Protocol handshake, used by SapSigner to sign the
+    // store's SAP setup (bag sign-sap-setup → fpinit.itunes.apple.com). The four
+    // workers live in the same AMS agent as the FairPlay/ADI ones, so they run on
+    // this one engine — no separate emulator instance.
+    //   Initialize(hardwareID)                       -> ctx
+    //   Exchange(version, hardwareID, ctx, input)    -> (output, result)
+    //   Sign(ctx, input)                             -> signature
+    //   Teardown(ctx)
+    uint64_t              Initialize(std::span<const uint8_t> hardwareID);
+    std::pair<std::vector<uint8_t>, int32_t>
+                          Exchange(uint32_t version,
+                                   std::span<const uint8_t> hardwareID,
+                                   uint64_t ctx,
+                                   std::span<const uint8_t> input);
+    std::vector<uint8_t>  Sign(uint64_t ctx, std::span<const uint8_t> input);
+    void                  Teardown(uint64_t ctx);
 
     // ── ADI (anisette "machine data", 10.9 Mac App Store flavour) ─────────────
     //
@@ -133,7 +154,7 @@ public:
     static constexpr size_t kChunkSize = 0x8000; // 32 KB — matches Go storeAgentChunkSize
 
 private:
-    StoreAgentMachine() = default;
+    CryptoEngine() = default;
 
     // ── guest address space ───────────────────────────────────────────────────
     // SAP images share the same layout as in SapMachine
@@ -210,6 +231,9 @@ private:
     uint64_t GuestRead64(uint64_t addr);
     uint32_t GuestRead32(uint64_t addr);
     std::vector<uint8_t> GuestReadBytes(uint64_t addr, uint32_t len);
+    // Read an (out-ptr, out-len) pair written by a SAP worker, then dispose the
+    // guest buffer via FairPlayDisposeStorage. Returns the bytes.
+    std::vector<uint8_t> ConsumeOutput(uint64_t ptrField, uint64_t lenField);
     void     RequireADI() const;
 
     uc_engine*                uc_            = nullptr;
@@ -218,4 +242,10 @@ private:
     std::unique_ptr<SapShims> shims_;
     uint64_t                  scratchCursor_ = 0;
     uint64_t                  FairPlayDisposeStorage     = 0; // _jEHf8Xzsv8K (AMS)
+
+    // SAP signing workers (resolved by name from AMS in CreateFromAMS).
+    uint64_t FairPlaySAPInit     = 0; // _cp2g1b9ro
+    uint64_t FairPlaySAPExchange = 0; // _Mib5yocT
+    uint64_t FairPlaySAPSign     = 0; // _Fc3vhtJDvr
+    uint64_t FairPlaySAPTeardown = 0; // _IPaI1oem5iL
 };

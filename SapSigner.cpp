@@ -414,7 +414,7 @@ std::unique_ptr<SapSigner> SapSigner::Create(
     }
 
     // 1. Start the emulated Apple SAP runtime (Catalina AppleMediaServices agent)
-    auto machine = SapMachine::CreateFromAMS(std::move(appleMediaServices), std::move(coreFP),
+    auto machine = CryptoEngine::CreateFromAMS(std::move(appleMediaServices), std::move(coreFP),
                                              std::move(coreFPIcxs), std::move(coreADI),
                                              config.hardwareID); // _get_mac_address shim
 

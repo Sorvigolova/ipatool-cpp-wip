@@ -1,5 +1,5 @@
-#include "StoreAgentMachine.h"
-#include "SapMachine.h"
+#include "CryptoEngine.h"
+#include "ShimRuntime.h"
 
 #include <unicorn/unicorn.h>
 
@@ -10,6 +10,7 @@
 #include <random>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 // x86-64 SysV arg registers — same as SapMachine
 static constexpr int kArgRegs[6] = {
@@ -56,13 +57,14 @@ static inline uint64_t AlignUp(uint64_t v, uint64_t a) { return (v+a-1)&~(a-1); 
 //    * Module init: AMS may need its __mod_init_func / ObjC +load run before the
 //      workers behave. If an entry misbehaves, run the init functions first.
 // ─────────────────────────────────────────────────────────────────────────────
-std::unique_ptr<StoreAgentMachine> StoreAgentMachine::CreateFromAMS(
+std::unique_ptr<CryptoEngine> CryptoEngine::CreateFromAMS(
     std::vector<uint8_t> appleMediaServices,
     std::vector<uint8_t> coreFP,
     std::vector<uint8_t> coreFPIcxs,
-    std::vector<uint8_t> coreADI)
+    std::vector<uint8_t> coreADI,
+    std::vector<uint8_t> hardwareID)
 {
-    auto m = std::unique_ptr<StoreAgentMachine>(new StoreAgentMachine());
+    auto m = std::unique_ptr<CryptoEngine>(new CryptoEngine());
 
     // 1. Unicorn x86-64
     UCK(uc_open(UC_ARCH_X86, UC_MODE_64, &m->uc_), "uc_open");
@@ -96,7 +98,8 @@ std::unique_ptr<StoreAgentMachine> StoreAgentMachine::CreateFromAMS(
                            cat::corefp::Export3, cat::corefp::Export4,
                            cat::corefp::Export5, cat::corefp::Export6 })
         coreExports[n] = imgCoreFP->Export(n, kCoreFPBase);
-    m->shims_ = std::make_unique<SapShims>(m->uc_, std::move(coreExports), std::move(coreFPIcxs));
+    m->shims_ = std::make_unique<SapShims>(m->uc_, std::move(coreExports),
+                                           std::move(coreFPIcxs), std::move(hardwareID));
     m->shims_->SetHeap(kHeapBase, kHeapSize);
 
     auto resolver = [&](std::string_view name) -> uint64_t {
@@ -142,6 +145,14 @@ std::unique_ptr<StoreAgentMachine> StoreAgentMachine::CreateFromAMS(
     try { m->FairPlayDisposeStorage =
               imgAms->Symbol(cat::ams::FairPlayDisposeStorage, kAgentBase); } catch (...) {}
 
+    // SAP signing workers (same AMS agent). Resolved exactly as the former
+    // SapMachine did — by Export with the obfuscated names — so the proven SAP
+    // path is unchanged now that it shares this one engine.
+    m->FairPlaySAPInit     = imgAms->Export("_cp2g1b9ro",   kAgentBase);
+    m->FairPlaySAPExchange = imgAms->Export("_Mib5yocT",    kAgentBase);
+    m->FairPlaySAPSign     = imgAms->Export("_Fc3vhtJDvr",  kAgentBase);
+    m->FairPlaySAPTeardown = imgAms->Export("_IPaI1oem5iL", kAgentBase);
+
     // 8. Fresh host identity until ImportAdiState() replaces it (same as Create).
     std::array<uint8_t, 16> uuid{};
     std::random_device rd;
@@ -155,7 +166,7 @@ std::unique_ptr<StoreAgentMachine> StoreAgentMachine::CreateFromAMS(
     return m;
 }
 
-StoreAgentMachine::~StoreAgentMachine() {
+CryptoEngine::~CryptoEngine() {
     shims_.reset();
     if (uc_) uc_close(uc_);
 }
@@ -164,7 +175,7 @@ StoreAgentMachine::~StoreAgentMachine() {
 //  Invoke
 // ═══════════════════════════════════════════════════════════════════════════
 
-uint64_t StoreAgentMachine::Invoke(uint64_t fn, std::initializer_list<uint64_t> args) {
+uint64_t CryptoEngine::Invoke(uint64_t fn, std::initializer_list<uint64_t> args) {
     if (!fn) throw std::runtime_error("StoreAgent entry point is zero");
 
     shims_->BeforeInvoke();
@@ -209,7 +220,7 @@ uint64_t StoreAgentMachine::Invoke(uint64_t fn, std::initializer_list<uint64_t> 
 //  Scratch helpers
 // ═══════════════════════════════════════════════════════════════════════════
 
-uint64_t StoreAgentMachine::Scratch(const void* data, uint64_t len) {
+uint64_t CryptoEngine::Scratch(const void* data, uint64_t len) {
     uint64_t reserved = AlignUp(std::max(len, uint64_t(1)), 16);
     if (scratchCursor_ + reserved > kScratchSize)
         throw std::runtime_error("StoreAgent scratch exhausted");
@@ -223,7 +234,7 @@ uint64_t StoreAgentMachine::Scratch(const void* data, uint64_t len) {
     return addr;
 }
 
-void StoreAgentMachine::ClearScratch() {
+void CryptoEngine::ClearScratch() {
     if (scratchCursor_) {
         std::vector<uint8_t> z(scratchCursor_, 0);
         uc_mem_write(uc_, kScratchBase, z.data(), scratchCursor_);
@@ -231,10 +242,10 @@ void StoreAgentMachine::ClearScratch() {
     scratchCursor_ = 0;
 }
 
-uint64_t StoreAgentMachine::GuestRead64(uint64_t addr) {
+uint64_t CryptoEngine::GuestRead64(uint64_t addr) {
     uint64_t v = 0; UCK(uc_mem_read(uc_, addr, &v, 8), "r64"); return v;
 }
-uint32_t StoreAgentMachine::GuestRead32(uint64_t addr) {
+uint32_t CryptoEngine::GuestRead32(uint64_t addr) {
     uint32_t v = 0; UCK(uc_mem_read(uc_, addr, &v, 4), "r32"); return v;
 }
 
@@ -242,7 +253,7 @@ uint32_t StoreAgentMachine::GuestRead32(uint64_t addr) {
 //  HardwareBlock — same format as SapMachine (24-byte, length-prefixed)
 // ═══════════════════════════════════════════════════════════════════════════
 
-/*static*/ std::vector<uint8_t> StoreAgentMachine::HardwareBlock(std::span<const uint8_t> id) {
+/*static*/ std::vector<uint8_t> CryptoEngine::HardwareBlock(std::span<const uint8_t> id) {
     if (id.empty() || id.size() > 20)
         throw std::runtime_error("StoreAgent hardware ID must be 1-20 bytes");
     std::vector<uint8_t> block(24, 0);
@@ -256,7 +267,7 @@ uint32_t StoreAgentMachine::GuestRead32(uint64_t addr) {
 //  SAP Protocol — port of storeagent.go initializeGlobal / initializeSession
 // ═══════════════════════════════════════════════════════════════════════════
 
-uint32_t StoreAgentMachine::InitializeGlobal(std::span<const uint8_t> hardwareID) {
+uint32_t CryptoEngine::InitializeGlobal(std::span<const uint8_t> hardwareID) {
     auto hw = HardwareBlock(hardwareID);
 
     // SC Info path as null-terminated C string
@@ -284,7 +295,7 @@ uint32_t StoreAgentMachine::InitializeGlobal(std::span<const uint8_t> hardwareID
     return ctx;
 }
 
-uint64_t StoreAgentMachine::InitializeSession(uint32_t globalCtx,
+uint64_t CryptoEngine::InitializeSession(uint32_t globalCtx,
                                                std::span<const uint8_t> dpInfo) {
     if (dpInfo.empty())
         throw std::runtime_error("StoreAgent dpInfo is empty");
@@ -314,7 +325,7 @@ uint64_t StoreAgentMachine::InitializeSession(uint32_t globalCtx,
 //  DecryptChunk — in-place decryption, up to kChunkSize bytes
 // ═══════════════════════════════════════════════════════════════════════════
 
-void StoreAgentMachine::DecryptChunk(uint64_t cryptRef, std::span<uint8_t> data) {
+void CryptoEngine::DecryptChunk(uint64_t cryptRef, std::span<uint8_t> data) {
     if (data.empty()) return;
     if (data.size() > kChunkSize)
         throw std::runtime_error(ipt::format("DecryptChunk: {} > {}", data.size(), kChunkSize));
@@ -344,7 +355,7 @@ void StoreAgentMachine::DecryptChunk(uint64_t cryptRef, std::span<uint8_t> data)
 //  CloseSession
 // ═══════════════════════════════════════════════════════════════════════════
 
-void StoreAgentMachine::CloseSession(uint64_t cryptRef) {
+void CryptoEngine::CloseSession(uint64_t cryptRef) {
     if (!cryptRef) return;
     int32_t st = static_cast<int32_t>(Invoke(FairPlayCryptEndAll, { cryptRef }));
     ClearScratch();
@@ -356,12 +367,12 @@ void StoreAgentMachine::CloseSession(uint64_t cryptRef) {
 //  ADI — storeagent's CoreADI wrappers
 // ═══════════════════════════════════════════════════════════════════════════
 
-void StoreAgentMachine::RequireADI() const {
+void CryptoEngine::RequireADI() const {
     if (!adiLoaded_)
         throw std::runtime_error("StoreAgent ADI is unavailable (CoreADI not loaded)");
 }
 
-std::vector<uint8_t> StoreAgentMachine::GuestReadBytes(uint64_t addr, uint32_t len) {
+std::vector<uint8_t> CryptoEngine::GuestReadBytes(uint64_t addr, uint32_t len) {
     if (!addr || !len) return {};
     if (len > (uint32_t(1) << 24))
         throw std::runtime_error(ipt::format("ADI output too large ({} bytes)", len));
@@ -370,8 +381,8 @@ std::vector<uint8_t> StoreAgentMachine::GuestReadBytes(uint64_t addr, uint32_t l
     return out;
 }
 
-StoreAgentMachine::AdiStartResult
-StoreAgentMachine::AdiStartProvisioning(uint64_t dsid, std::span<const uint8_t> serverData) {
+CryptoEngine::AdiStartResult
+CryptoEngine::AdiStartProvisioning(uint64_t dsid, std::span<const uint8_t> serverData) {
     RequireADI();
     if (serverData.empty())
         throw std::runtime_error("ADI provisioning data (x-apple-md-data) is empty");
@@ -398,7 +409,7 @@ StoreAgentMachine::AdiStartProvisioning(uint64_t dsid, std::span<const uint8_t> 
     return r;
 }
 
-void StoreAgentMachine::AdiEndProvisioning(uint32_t session,
+void CryptoEngine::AdiEndProvisioning(uint32_t session,
                                            std::span<const uint8_t> settingInfo,
                                            std::span<const uint8_t> transportKey) {
     RequireADI();
@@ -418,8 +429,8 @@ void StoreAgentMachine::AdiEndProvisioning(uint32_t session,
         throw std::runtime_error(ipt::format("ADI end provisioning returned {}", status));
 }
 
-std::optional<StoreAgentMachine::AdiOTP>
-StoreAgentMachine::AdiRequestOTP(uint64_t dsid, int32_t* statusOut) {
+std::optional<CryptoEngine::AdiOTP>
+CryptoEngine::AdiRequestOTP(uint64_t dsid, int32_t* statusOut) {
     RequireADI();
     uint64_t midPtr = Scratch(8);
     uint64_t midLen = Scratch(4);
@@ -441,7 +452,7 @@ StoreAgentMachine::AdiRequestOTP(uint64_t dsid, int32_t* statusOut) {
     return r;
 }
 
-int32_t StoreAgentMachine::AdiErase(uint64_t dsid) {
+int32_t CryptoEngine::AdiErase(uint64_t dsid) {
     RequireADI();
     int32_t status = static_cast<int32_t>(Invoke(ADIProvisioningErase, { dsid }));
     ClearScratch();
@@ -452,14 +463,14 @@ int32_t StoreAgentMachine::AdiErase(uint64_t dsid) {
 //   +[AKADIProxy setIDMSRoutingInfo:forDSID:] → ADISetIDMSRouting(dsid, routingInfo)
 //   +[AKADIProxy getIDMSRoutingInfo:forDSID:] → ADIGetIDMSRouting(dsid, uint64* out)
 // routingInfo is passed/returned by value as a uint64. CoreADI persists it to adi.pb.
-int32_t StoreAgentMachine::AdiSetIDMSRouting(uint64_t dsid, uint64_t routingInfo) {
+int32_t CryptoEngine::AdiSetIDMSRouting(uint64_t dsid, uint64_t routingInfo) {
     RequireADI();
     int32_t status = static_cast<int32_t>(Invoke(ADISetIDMSRouting, { dsid, routingInfo }));
     ClearScratch();
     return status;
 }
 
-uint64_t StoreAgentMachine::AdiGetIDMSRouting(uint64_t dsid, int32_t* statusOut) {
+uint64_t CryptoEngine::AdiGetIDMSRouting(uint64_t dsid, int32_t* statusOut) {
     RequireADI();
     uint64_t outPtr = Scratch(8);
     uint64_t zero = 0;
@@ -471,8 +482,8 @@ uint64_t StoreAgentMachine::AdiGetIDMSRouting(uint64_t dsid, int32_t* statusOut)
     return rinfo;
 }
 
-StoreAgentMachine::AdiSyncResult
-StoreAgentMachine::AdiSynchronize(uint64_t dsid, std::span<const uint8_t> serverData) {
+CryptoEngine::AdiSyncResult
+CryptoEngine::AdiSynchronize(uint64_t dsid, std::span<const uint8_t> serverData) {
     RequireADI();
     if (serverData.empty())
         throw std::runtime_error("ADI machine sync data (x-apple-md-data) is empty");
@@ -503,20 +514,20 @@ StoreAgentMachine::AdiSynchronize(uint64_t dsid, std::span<const uint8_t> server
     return r;
 }
 
-std::vector<uint8_t> StoreAgentMachine::GetSyncState() const {
+std::vector<uint8_t> CryptoEngine::GetSyncState() const {
     const auto& files = shims_->GetVirtualFiles();
     auto it = files.find(kSyncStatePath);
     return it != files.end() ? it->second : std::vector<uint8_t>{};
 }
 
-void StoreAgentMachine::SetSyncState(std::vector<uint8_t> state) {
+void CryptoEngine::SetSyncState(std::vector<uint8_t> state) {
     auto files = shims_->GetVirtualFiles();
     if (state.empty()) files.erase(kSyncStatePath);
     else               files[kSyncStatePath] = std::move(state);
     shims_->SetVirtualFiles(std::move(files), shims_->GetVirtualDirs());
 }
 
-int32_t StoreAgentMachine::ImportKeyBag(uint32_t globalCtx, std::span<const uint8_t> keyBag) {
+int32_t CryptoEngine::ImportKeyBag(uint32_t globalCtx, std::span<const uint8_t> keyBag) {
     if (keyBag.empty()) throw std::runtime_error("FairPlay keybag is empty");
     uint64_t kbAddr = Scratch(keyBag.data(), keyBag.size());
     int32_t status = static_cast<int32_t>(Invoke(FairPlayImportKeybagData, {
@@ -532,7 +543,7 @@ int32_t StoreAgentMachine::ImportKeyBag(uint32_t globalCtx, std::span<const uint
 static constexpr uint32_t kAdiStateMagic   = 0x53494441; // "ADIS"
 static constexpr uint32_t kAdiStateVersion = 1;
 
-std::vector<uint8_t> StoreAgentMachine::ExportAdiState() const {
+std::vector<uint8_t> CryptoEngine::ExportAdiState() const {
     RequireADI();
     std::vector<uint8_t> out;
     auto put32 = [&](uint32_t v) {
@@ -558,7 +569,7 @@ std::vector<uint8_t> StoreAgentMachine::ExportAdiState() const {
     return out;
 }
 
-void StoreAgentMachine::ImportAdiState(std::span<const uint8_t> state) {
+void CryptoEngine::ImportAdiState(std::span<const uint8_t> state) {
     RequireADI();
     size_t pos = 0;
     auto need = [&](size_t n) {
@@ -606,7 +617,7 @@ void StoreAgentMachine::ImportAdiState(std::span<const uint8_t> state) {
 //  KBSyncData — FairPlayKeybagSyncData (port of sapsigner emulator)
 // ═══════════════════════════════════════════════════════════════════════════
 
-std::vector<uint8_t> StoreAgentMachine::KBSyncData(uint32_t globalCtx, uint64_t dsid) {
+std::vector<uint8_t> CryptoEngine::KBSyncData(uint32_t globalCtx, uint64_t dsid) {
     uint64_t ptrFld = Scratch(8);   // out: pointer to the blob
     uint64_t lenFld = Scratch(8);   // out: uint32 length (zeroed 8 bytes)
 
@@ -629,4 +640,84 @@ std::vector<uint8_t> StoreAgentMachine::KBSyncData(uint32_t globalCtx, uint64_t 
         try { Invoke(FairPlayDisposeStorage, { ptr }); } catch (...) {} // non-fatal
     }
     return out;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  SAP signing (FairPlay domain) — ported from the former SapMachine. The four
+//  workers live in the same AMS agent, so SAP runs on this one engine.
+// ═══════════════════════════════════════════════════════════════════════════
+
+std::vector<uint8_t> CryptoEngine::ConsumeOutput(uint64_t ptrFld, uint64_t lenFld) {
+    uint64_t ptr = GuestRead64(ptrFld);
+    uint64_t len = GuestRead64(lenFld);
+    std::vector<uint8_t> out;
+    if (ptr && len) {
+        out.resize(len);
+        UCK(uc_mem_read(uc_, ptr, out.data(), len), "read SAP output");
+    }
+    if (ptr && FairPlayDisposeStorage) {
+        try { Invoke(FairPlayDisposeStorage, { ptr }); } catch (...) {} // non-fatal
+    }
+    return out;
+}
+
+uint64_t CryptoEngine::Initialize(std::span<const uint8_t> hwID) {
+    auto hw = HardwareBlock(hwID);
+    ClearScratch();
+    uint64_t ctxFld = Scratch(8);
+    uint64_t hwAddr = Scratch(hw.data(), hw.size());
+    int32_t  status = static_cast<int32_t>(Invoke(FairPlaySAPInit, { ctxFld, hwAddr }));
+    uint64_t ctx    = GuestRead64(ctxFld);
+    ClearScratch();
+    if (status != 0) throw std::runtime_error(ipt::format("SAP Initialize returned {}", status));
+    if (!ctx) throw std::runtime_error("SAP Initialize returned null context");
+    return ctx;
+}
+
+std::pair<std::vector<uint8_t>, int32_t>
+CryptoEngine::Exchange(uint32_t version, std::span<const uint8_t> hwID,
+                       uint64_t ctx, std::span<const uint8_t> input) {
+    auto hw = HardwareBlock(hwID);
+    ClearScratch();
+    uint64_t hwAddr    = Scratch(hw.data(), hw.size());
+    uint64_t inAddr    = Scratch(input.data(), input.size());
+    uint64_t outPtrFld = Scratch(8);
+    uint64_t outLenFld = Scratch(8);
+    uint64_t resFld    = Scratch(4);
+
+    int32_t status = static_cast<int32_t>(Invoke(FairPlaySAPExchange, {
+        uint64_t(version), hwAddr, ctx,
+        inAddr, uint64_t(input.size()),
+        outPtrFld, outLenFld, resFld
+    }));
+    if (status != 0) { ClearScratch(); throw std::runtime_error(ipt::format("SAP Exchange returned {}", status)); }
+
+    auto out = ConsumeOutput(outPtrFld, outLenFld);
+    int32_t result = static_cast<int32_t>(GuestRead32(resFld));
+    ClearScratch();
+    return { std::move(out), result };
+}
+
+std::vector<uint8_t> CryptoEngine::Sign(uint64_t ctx, std::span<const uint8_t> input) {
+    ClearScratch();
+    uint64_t inAddr    = Scratch(input.data(), input.size());
+    uint64_t outPtrFld = Scratch(8);
+    uint64_t outLenFld = Scratch(8);
+
+    int32_t status = static_cast<int32_t>(Invoke(FairPlaySAPSign, {
+        ctx, inAddr, uint64_t(input.size()), outPtrFld, outLenFld
+    }));
+    if (status != 0) { ClearScratch(); throw std::runtime_error(ipt::format("SAP Sign returned {}", status)); }
+
+    auto sig = ConsumeOutput(outPtrFld, outLenFld);
+    ClearScratch();
+    if (sig.empty()) throw std::runtime_error("SAP Sign returned empty signature");
+    return sig;
+}
+
+void CryptoEngine::Teardown(uint64_t ctx) {
+    ClearScratch();
+    int32_t st = static_cast<int32_t>(Invoke(FairPlaySAPTeardown, { ctx }));
+    ClearScratch();
+    if (st != 0) throw std::runtime_error(ipt::format("SAP Teardown returned {}", st));
 }

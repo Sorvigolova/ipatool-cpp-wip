@@ -52,7 +52,7 @@ std::string build_query(const std::map<std::string, std::string>& params);
 
 // Forward declaration — SapSigner.h for full type
 class SapSigner;
-class StoreAgentMachine;
+class CryptoEngine;
 
 class AppStore {
 public:
@@ -224,11 +224,11 @@ private:
     std::string m_bagMdFinish;           // bag md-finish-provisioning (if present)
     std::string m_bagAmdFinish;          // bag amd-finish-provisioning (if present)
     std::string m_mdFamily = "X-Apple-AMD"; // header family (AMD by default; MD if the server asks with x-apple-md-action)
-    std::shared_ptr<StoreAgentMachine> m_adi; // CoreADI + FairPlay, lives for the run
-    uint32_t    m_adiCtx = 0;            // FairPlay global context on m_adi (0 = not initialised yet)
+    std::shared_ptr<CryptoEngine> m_engine; // CoreADI + FairPlay, lives for the run
+    uint32_t    m_adiCtx = 0;            // FairPlay global context on m_engine (0 = not initialised yet)
 
     void init_store_adi(const std::string& cookieFile);
-    StoreAgentMachine& adi_machine();    // lazy create + import state (cheap: NO FairPlay init)
+    CryptoEngine& engine();    // lazy create + import state (cheap: NO FairPlay init)
     // GSA anisette: AdiRequestOTP(gsa machine DSID -2); provisions on demand via
     // gsa_provision_machine() when the DSID isn't provisioned yet. Fills an
     // AnisetteData (X-Apple-I-MD family) from the local emulated CoreADI.
@@ -265,7 +265,7 @@ private:
     const std::map<std::string, std::string>& gsa_bag_all();  // fetch-once, return whole bag
     std::string gsa_bag(const std::string& key);
 
-    // Lazy FairPlayInitContext on m_adi — the slow part (~15-20 s under
+    // Lazy FairPlayInitContext on m_engine — the slow part (~15-20 s under
     // Unicorn). Only kbsync and the keybag import need the context; OTP
     // generation (X-Apple-MD headers) and erase do not, so they never pay for it.
     // IPATOOL_ADI_EAGER_FP=1 restores the old behaviour (init right at creation).

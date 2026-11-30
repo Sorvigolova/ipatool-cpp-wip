@@ -1,5 +1,5 @@
 #pragma once
-#include "SapMachine.h"
+#include "CryptoEngine.h"
 
 #include <cstdint>
 #include <memory>
@@ -87,7 +87,7 @@ private:
 
     SapSigner() = default;
 
-    std::unique_ptr<SapMachine> machine_;
+    std::unique_ptr<CryptoEngine> machine_;
     uint64_t                    sapCtx_  = 0;
     std::vector<uint8_t>        hardware_;
     std::mutex                  mu_;
