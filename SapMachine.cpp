@@ -519,6 +519,13 @@ void SapShims::RegisterPlatformServices() {
         "_CFUUIDCreateString", "_IORegistryEntryFromPath",
         "_IORegistryEntrySearchCFProperty", "_IOServiceMatching",
         "_getenv", "_pthread_self",
+        "_getuid",                            // 0 = root (matches Majd's returnZero)
+        "_CFBundleCopyResourcesDirectoryURL", // NULL URL → CoreFP falls back to ./CoreFP.icxs
+        // CoreADI /Users/Shared/adi setup: permissions + Time-Machine exclusion.
+        // All no-ops in our VFS (Majd returnZero's these).
+        "_umask", "_chmod", "_fchmod",
+        "_CSBackupSetItemExcluded", "_CSBackupIsItemExcluded",
+        "_CFURLCopyResourcePropertyForKey", "_CFURLSetResourcePropertyForKey",
     }, [this]() { SetResult(0); });
 
     // ── returnFakeHandle group ────────────────────────────────────────────────
@@ -530,15 +537,20 @@ void SapShims::RegisterPlatformServices() {
         // non-NULL handle so it takes the "bundle found" path and reveals which
         // bundle method it calls next (instead of silently skipping it on NULL).
         "_CFBundleGetBundleWithIdentifier",
+        // CoreADI builds a CFURL for /Users/Shared/adi; it uses the handle opaquely
+        // (actual file I/O goes through raw-path stat/open). Non-NULL = Majd's path.
+        "_CFURLCreateFromFileSystemRepresentation",
     }, [this]() { SetResult(kFakeHandle); });
 
     // ── returnZero (release/mutex) group ──────────────────────────────────────
     AddAliases({
         "_CFRelease", "_IOObjectRelease",
         "_pthread_mutex_lock", "_pthread_mutex_unlock",
-        "_pthread_rwlock_init",  "_pthread_rwlock_init$UNIX2003",
-        "_pthread_rwlock_unlock","_pthread_rwlock_unlock$UNIX2003",
-        "_pthread_rwlock_wrlock","_pthread_rwlock_wrlock$UNIX2003",
+        "_pthread_rwlock_init",   "_pthread_rwlock_init$UNIX2003",
+        "_pthread_rwlock_destroy","_pthread_rwlock_destroy$UNIX2003",
+        "_pthread_rwlock_rdlock", "_pthread_rwlock_rdlock$UNIX2003",
+        "_pthread_rwlock_unlock", "_pthread_rwlock_unlock$UNIX2003",
+        "_pthread_rwlock_wrlock", "_pthread_rwlock_wrlock$UNIX2003",
     }, [this]() { SetResult(0); });
 
     // ── returnMinusOne group ───────────────────────────────────────────────────
@@ -860,6 +872,24 @@ void SapShims::RegisterPlatformServices() {
     AddAliases({"_munmap", "_munmap$UNIX2003"}, [this]() {
         uint64_t addr = Arg(0);
         if (allocations_.count(addr)) HeapFree(addr);
+        SetResult(0);
+    });
+
+    // ── NSVersionOfRunTimeLibrary ───────────────────────────────────────────────
+    // Returns a dylib's Mach-O current_version (major<<16|minor<<8|patch), or -1 if
+    // not loaded. AMS version-gates on it (e.g. cmp eax, 0x04E40000 == 1252.0.0).
+    // Log which library is queried so we can decide what version to report; return
+    // 0 for now (conservative "old" branch — kbsync works on it).
+    AddFunction("_NSVersionOfRunTimeLibrary", [this]() {
+        std::string name = GuestReadCString(Arg(0));
+        // DELIBERATELY report 0 (old), NOT the real Catalina libSystem 1281.100.1.
+        // AMS gates on "System" >= 0x04E40000 (1252 ≈ 10.13): the modern branch
+        // talks to a daemon via Mach IPC (mig_get_reply_port / voucher_mach_msg_set
+        // / mach_msg), which we don't emulate off-device. Reporting an old version
+        // forces the in-process path — the one on which kbsync/SAP actually work.
+        if (traceUnknown_)
+            std::fprintf(stderr, "[nsver] NSVersionOfRunTimeLibrary(\"%s\") -> 0 (force in-process)\n",
+                         name.c_str());
         SetResult(0);
     });
 }

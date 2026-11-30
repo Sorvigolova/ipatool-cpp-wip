@@ -14,7 +14,7 @@ Uses **libcurl** for networking and a small **Unicorn Engine** sandbox to run Ap
 - Generates a **kbsync** blob locally and uses it to sign the `volumeStoreDownloadProduct` download request, with a `redownloadProduct → updateProduct` fallback cascade.
 - Decrypts encrypted macOS `.pkg` downloads.
 
-SAP signing, kbsync generation and `.pkg` decryption are done by emulating Apple's own obfuscated dylibs (`CoreFP`, `CommerceCore`, `CommerceKit`, `storeagent`) inside a Unicorn x86-64 sandbox — no Apple binaries run natively on the host. Those asset files live in `sap_assets/` and are embedded into the executable at build time.
+SAP signing, kbsync generation, GSA/ADI anisette and `.pkg` decryption are done by emulating Apple's own obfuscated dylibs (`CoreFP`, `CoreFP.icxs`, `CoreADI`, `AppleMediaServices`) inside a Unicorn x86-64 sandbox — no Apple binaries run natively on the host. Those asset files live in `binary_assets/` and are embedded into the executable at build time.
 
 ---
 
@@ -67,7 +67,7 @@ ipatool-cpp protects your Apple ID credentials using machine-bound encryption �
 > curl uses **mbedTLS** as its TLS backend too. mbedTLS ships pre-generated
 > sources, so **neither Perl nor Python** is needed to build it.
 
-The SAP asset dylibs are not a package — they ship in `sap_assets/` in the repo and are embedded at build time (objcopy on Linux, RC resources on Windows, or loaded from the folder in development builds).
+The Apple binary assets are not a package — they ship in `binary_assets/` in the repo and are embedded at build time (objcopy on Linux, RC resources on Windows, or loaded from the folder in development builds).
 
 ---
 
@@ -526,11 +526,11 @@ On Windows these are in `%USERPROFILE%\.ipatool\`. The account file is always en
 - `SapMachine.cpp/.h` — Unicorn runtime for `CoreFP`/`CommerceCore`/`CommerceKit` and the syscall/library shims (`SapShims`)
 - `StoreAgentMachine.cpp/.h` — Unicorn runtime for `storeagent`: `FairPlayGlobalContextInit`, `.pkg` chunk decryption, and `FairPlayKBSyncDataWithDSID` (kbsync)
 - `MachImage.cpp/.h` — Mach-O 64 loader/relocator (segments, binds, rebases) for the sandbox
-- `sap_embedded_assets.h` — accessor for the SAP dylibs embedded via objcopy (Linux/ELF)
-- `sap_resources.h` — resource IDs for the SAP dylibs embedded as Windows RC data
+- `binary_embedded_assets.h` — accessor for the Apple dylibs embedded via objcopy (Linux/ELF)
+- `binary_resources.h` — resource IDs for the Apple dylibs embedded as Windows RC data
 
 **Misc**
 - `compat_format.h` — dependency-free `ipt::format()` (`{}` / `{:#x}`) used for diagnostics; no `std::format` / fmtlib
 - `CMakeLists.txt` — cross-platform build (vcpkg + static support + asset embedding)
-- `sap_assets/` — Apple FairPlay dylibs embedded at build time (not tracked for redistribution)
+- `binary_assets/` — Apple FairPlay dylibs embedded at build time (not tracked for redistribution)
 ```

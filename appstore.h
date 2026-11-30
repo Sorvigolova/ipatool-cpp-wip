@@ -260,12 +260,10 @@ private:
     // Software identity (majd/akd parity). Everything the GSA/Mid flow sends —
     // X-Mme-Device-Id and X-Apple-I-MD-LU — derives from one persisted 16-byte
     // seed, so provisioning and every later login present a single coherent
-    // machine. RINFO is captured at provisioning and persisted beside the seed.
+    // machine. RINFO is captured at provisioning and persisted in adi.pb (CoreADI).
     std::vector<uint8_t> m_gsaIdentifier;
-    uint64_t    m_gsaRinfo = 0;
-    std::string gsa_identity_path() const;   // sidecar next to the ADI state
-    void        gsa_load_identity();         // load-or-create seed (+ rinfo)
-    void        gsa_save_identity() const;   // persist seed + rinfo
+    uint64_t    m_gsaRinfo = 0;              // session fallback only; adi.pb is authoritative
+    void        gsa_load_identity();         // derive seed deterministically from host MAC
 
     // GSA "bag" (urls), fetched once via the bootstrap lookup and used by the
     // provisioning (midStart/Finish) paths. gsa_bag() returns the full URL for a
