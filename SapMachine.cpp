@@ -11,6 +11,7 @@
 #include <cstring>
 #include <functional>
 #include "compat_format.h"
+#include "catalina_symbols.h"   // cat::coreadi::Worker / Second
 #include <random>
 #include <stdexcept>
 
@@ -1168,7 +1169,7 @@ std::unique_ptr<SapMachine> SapMachine::CreateFromAMS(
     // Register CoreADI as a dlopen'able dylib (real handle; CoreFP stays sentinel).
     {
         std::unordered_map<std::string, uint64_t> adiExports;
-        for (const char* n : { "_cvu8io98wun", "_vdfut768ig" })
+        for (const char* n : { cat::coreadi::Worker, cat::coreadi::Second })
             try { adiExports[n] = imgCoreADI->Export(n, kCoreADIBase); } catch (...) {}
         m->shims_->RegisterDylib(
             "/System/Library/PrivateFrameworks/CoreADI.framework/CoreADI",

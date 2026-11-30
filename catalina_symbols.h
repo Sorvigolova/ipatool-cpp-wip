@@ -48,8 +48,8 @@ namespace cat::ams {   // local symbols inside AppleMediaServices
 
 namespace cat::coreadi {   // CoreADI.framework exports (dlopen'd by AMS)
     // Two exports; one is the dispatch worker, the second is not yet identified.
-    inline constexpr const char* Worker = "_cvu8io98wun"; // 0x088140
-    inline constexpr const char* Second = "_vdfut768ig";  // 0x0979a0
+    inline constexpr const char* Worker = "_vdfut768ig";  // 0x0979a0  (dispatch worker)
+    inline constexpr const char* Second = "_cvu8io98wun"; // 0x088140  (not yet identified)
 } // namespace cat::coreadi
 
 namespace cat::corefp {    // CoreFP.framework exports (dlopen'd by AMS)
