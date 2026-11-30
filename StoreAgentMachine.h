@@ -17,15 +17,14 @@ typedef struct uc_struct uc_engine;
 // ─────────────────────────────────────────────────────────────────────────────
 //  StoreAgentMachine
 //
-//  Port of ipatool internal/sap/machine/storeagent.go.
-//
-//  Runs the Apple storeagent binary under Unicorn x86-64 alongside the
-//  usual CoreFP/CommerceCore/CommerceKit dylibs to decrypt macOS .pkg files
-//  purchased from the App Store.
+//  Runs the Catalina (10.15) AppleMediaServices FairPlay/ADI agent under Unicorn
+//  x86-64 — with CoreADI + CoreFP dlopen()'d — to produce the kbsync keybag blob,
+//  provision ADI/anisette, and decrypt macOS .pkg files from the App Store.
+//  Entry points are resolved by name (see catalina_symbols.h).
 //
 //  Usage:
-//      auto sa = StoreAgentMachine::Create(coreFP, commerceCore,
-//                                          commerceKit, coreFPIcxs, storeagent);
+//      auto sa = StoreAgentMachine::CreateFromAMS(appleMediaServices, coreFP,
+//                                                 coreFPIcxs, coreADI);
 //      auto globalCtx = sa->InitializeGlobal(hardwareID);  // raw MAC bytes
 //      auto cryptRef   = sa->InitializeSession(globalCtx, dpInfo);
 //      sa->DecryptChunk(cryptRef, data);   // in-place, 32 KB at a time
@@ -33,22 +32,10 @@ typedef struct uc_struct uc_engine;
 // ─────────────────────────────────────────────────────────────────────────────
 class StoreAgentMachine {
 public:
-    // coreADI is optional: pass the 10.9 CoreADI.framework/CoreADI binary
-    // (fat or x86-64) to enable the Adi* calls below; leave it empty otherwise.
-    static std::unique_ptr<StoreAgentMachine> Create(
-        std::vector<uint8_t> coreFP,
-        std::vector<uint8_t> commerceCore,
-        std::vector<uint8_t> commerceKit,
-        std::vector<uint8_t> coreFPIcxs,
-        std::vector<uint8_t> storeAgent,
-        std::vector<uint8_t> coreADI = {});
-
-    // Catalina (10.15) asset set. AppleMediaServices consolidates what the 10.9
-    // storeagent + CommerceKit + CommerceCore used to provide; it dlopen()s
-    // CoreADI and CoreFP at runtime. Entry points are resolved BY NAME from AMS
-    // (see catalina_symbols.h), so all the Adi*/FairPlay* methods below work
-    // unchanged. Hardware ID comes from IOKit inside AMS (no _get_mac_address),
-    // so pass the raw MAC to InitializeGlobal() as usual / see the IOKit shim.
+    // Catalina (10.15) asset set — the only factory. AppleMediaServices is the
+    // FairPlay/ADI agent: it dlopen()s CoreADI and CoreFP at runtime and carries
+    // the ADI/FairPlay workers as local symbols, resolved BY NAME (see
+    // catalina_symbols.h). Pass the raw MAC to InitializeGlobal() as usual.
     static std::unique_ptr<StoreAgentMachine> CreateFromAMS(
         std::vector<uint8_t> appleMediaServices,
         std::vector<uint8_t> coreFP,
@@ -158,32 +145,31 @@ private:
     static constexpr uint64_t kPageSize     = 0x1000;
 
     // ── entry points ─────────────────────────────────────────────────────────
-    // Instance members, not constants: defaults are the 10.9 storeagent offsets
-    // (kAgentBase + N, from storeagent.go) used by Create(). CreateFromAMS()
-    // overwrites each one by resolving the same function by name from AMS, so
-    // the Adi*/FairPlay* methods below are shared across both asset sets.
-    uint64_t FairPlayInitContext      = kAgentBase + 0x0c5fc0; // _XtCqEf5X
-    uint64_t FairPlayCryptBegin       = kAgentBase + 0x0debd0; // _NOAHabXy
-    uint64_t FairPlayDecryptOneSample = kAgentBase + 0x0ee700; // _YHrWZQ6wU
-    uint64_t FairPlayCryptEndAll      = kAgentBase + 0x1212d0; // _Hz73b
+    // Instance members resolved BY NAME from AppleMediaServices in CreateFromAMS
+    // (see catalina_symbols.h). Default 0 — a 0 here means CreateFromAMS failed to
+    // resolve the symbol (Invoke would fault loudly), never a silent wrong address.
+    uint64_t FairPlayInitContext      = 0; // _XtCqEf5X
+    uint64_t FairPlayCryptBegin       = 0; // _NOAHabXy
+    uint64_t FairPlayDecryptOneSample = 0; // _YHrWZQ6wU
+    uint64_t FairPlayCryptEndAll      = 0; // _Hz73b
     // (ctx, dsid, 0, 1, &outPtr, &outLen) -> 0 on success
-    uint64_t FairPlayKeybagSyncData   = kAgentBase + 0x0c93c0; // _Mt76Vq80ux
+    uint64_t FairPlayKeybagSyncData   = 0; // _Mt76Vq80ux
     // (globalCtx, keybag, len) — FairPlay keybag import used by
     // -[ADIProvisioningOperation run] ("Imported FP keybag from machine provisioning")
-    uint64_t FairPlayImportKeybagData = kAgentBase + 0x0d5ce0; // _lCUad
+    uint64_t FairPlayImportKeybagData = 0; // _lCUad
 
-    // ADI wrappers (storeagent 10.9, Pisa-215.1), all return int32 status:
+    // ADI wrappers, all return int32 status:
     //   start (u64 dsid, u8* spim, u32 len, u8** cpim, u32* cpimLen, u32* session)
     //   end   (u32 session, u8* settingInfo, u32 len, u8* transportKey, u32 len)
     //   otp   (u64 dsid, u8** mid, u32* midLen, u8** otp, u32* otpLen)
     //   erase (u64 dsid)
     //   sync  (u64 dsid, u8* sim, u32 len, u8** machineId, u32* len,
     //          u8** clientData, u32* len)  — 7th argument on the stack
-    uint64_t ADIProvisioningStart = kAgentBase + 0x1a8cf0; // _rsegvyrt87
-    uint64_t ADIProvisioningEnd   = kAgentBase + 0x1a9880; // _uv5t6nhkui
-    uint64_t ADIOTPRequest        = kAgentBase + 0x1aa100; // _qi864985u0
-    uint64_t ADIProvisioningErase = kAgentBase + 0x1aed40; // _p435tmhbla
-    uint64_t ADISynchronize       = kAgentBase + 0x1ab240; // _tn46gtiuhw
+    uint64_t ADIProvisioningStart = 0; // _rsegvyrt87
+    uint64_t ADIProvisioningEnd   = 0; // _uv5t6nhkui
+    uint64_t ADIOTPRequest        = 0; // _qi864985u0
+    uint64_t ADIProvisioningErase = 0; // _p435tmhbla
+    uint64_t ADISynchronize       = 0; // _tn46gtiuhw
     // Host-side slot for syncState inside the virtual-file map (not under a
     // virtual root, so guest code never sees it).
     static constexpr const char* kSyncStatePath = "/ipatool/adi-sync-state";
@@ -221,5 +207,5 @@ private:
     std::array<uint8_t, 16>   hostUUID_{};
     std::unique_ptr<SapShims> shims_;
     uint64_t                  scratchCursor_ = 0;
-    uint64_t                  FairPlayDisposeStorage     = 0; // _jEHf8Xzsv8K (CommerceKit)
+    uint64_t                  FairPlayDisposeStorage     = 0; // _jEHf8Xzsv8K (AMS)
 };

@@ -145,6 +145,18 @@ void SapShims::Dispatch(uint64_t addr) {
         Fail(ipt::format("guest entered unknown shim {:#x}", addr));
         return;
     }
+    // Trace EVERY shim call (not just unimplemented ones), and print the guest
+    // RETURN ADDRESS it was called from — [RSP] holds it right after the guest's
+    // `call`, i.e. the instruction just past the call site. Lets us map each shim
+    // call back to a function/offset in the disassembly (AMS @ 0x1000c0.., CoreFP
+    // @ 0x100000.., CoreADI @ 0x100100..). Gated behind IPATOOL_SHIM_TRACE.
+    if (traceUnknown_) {
+        uint64_t rsp = 0, ret = 0;
+        uc_reg_read(uc_, UC_X86_REG_RSP, &rsp);
+        uc_mem_read(uc_, rsp, &ret, 8);
+        std::fprintf(stderr, "[call] %-30s <- %#018llx\n",
+                     it->second.first.c_str(), (unsigned long long)ret);
+    }
     try { it->second.second(); }
     catch (const std::exception& e) { Fail(ipt::format("{}: {}", it->second.first, e.what())); }
 }
@@ -513,6 +525,10 @@ void SapShims::RegisterPlatformServices() {
         "_CFDictionaryGetValue", "_DADiskCopyDescription",
         "_DADiskCreateFromBSDName", "_DASessionCreate",
         "_IORegistryEntryCreateCFProperty",
+        // Catalina CoreFP looks up its own bundle during GlobalInit; hand back a
+        // non-NULL handle so it takes the "bundle found" path and reveals which
+        // bundle method it calls next (instead of silently skipping it on NULL).
+        "_CFBundleGetBundleWithIdentifier",
     }, [this]() { SetResult(kFakeHandle); });
 
     // ── returnZero (release/mutex) group ──────────────────────────────────────
@@ -534,6 +550,24 @@ void SapShims::RegisterPlatformServices() {
     AddAliases({"_abort", "___stack_chk_fail", "dyld_stub_binder"},
                []() { throw std::runtime_error("guest aborted"); });
 
+    // ── __chkstk_darwin — stack probe ──────────────────────────────────────────
+    // Modern clang (Catalina+ toolchain) emits a call to ____chkstk_darwin in the
+    // prologue of functions with large stack frames. The ABI is non-standard:
+    //     mov  $frame_size, %eax
+    //     call ____chkstk_darwin   ; probes the frame's pages, PRESERVES %rax
+    //     sub  %rax, %rsp          ; caller subtracts the frame size afterwards
+    // The default "unimplemented import" handler does SetResult(0), which zeroes
+    // %rax → the caller then does `sub $0, %rsp`, the frame collapses to nothing,
+    // locals overwrite the caller's frame/return address, and FairPlay's
+    // GlobalInit comes back -42076. The 10.9 binaries predate __chkstk_darwin, so
+    // this only bites on the Catalina (AMS/CoreFP) asset set.
+    //
+    // Our guest stack is fully pre-mapped (kStackBase..kStackEnd, UC_PROT_ALL) —
+    // no guard page, no lazy growth — so there is nothing to probe. The only
+    // requirement is to return WITHOUT touching any register. An empty handler
+    // does exactly that: no SetResult → %rax (and everything else) is preserved.
+    AddAliases({"____chkstk_darwin", "___chkstk_darwin"}, []() { /* no-op: preserve %rax */ });
+
     // ── CFString ──────────────────────────────────────────────────────────────
     AddFunction("_CFStringCreateWithCString", [this]() {
         std::string val = GuestReadCString(Arg(1)); // arg0=allocator, arg1=cstr
@@ -542,10 +576,23 @@ void SapShims::RegisterPlatformServices() {
         else
             SetResult(0);
     });
-    AddFunction("_CFStringCreateWithCStringNoCopy", [this]() { SetResult(0); });
+    // Return the input C-string pointer itself as the CFString "handle", so a
+    // later CFStringGetCString can read the original string back. Returning NULL
+    // here (the old behaviour) drops the string FairPlay round-trips through a
+    // NoCopy CFString during GlobalInit → the readback is empty → -42408.
+    AddFunction("_CFStringCreateWithCStringNoCopy", [this]() { SetResult(Arg(1)); });
     AddFunction("_CFStringGetCString", [this]() {
-        uint64_t buf = Arg(1); uint64_t cap = Arg(2);
-        if (buf && cap) { uint8_t nul = 0; GuestWrite(buf, &nul, 1); }
+        uint64_t handle = Arg(0), buf = Arg(1), cap = Arg(2);
+        if (!buf || !cap) { SetResult(0); return; }
+        // The handle is the char* pointer handed back by …NoCopy above; read the
+        // original string from it (NULL / sentinel handle → empty string).
+        std::string value;
+        if (handle != 0 && handle != kFakeHandle)
+            value = GuestReadCString(handle);
+        std::string enc = value;
+        enc.push_back('\0');
+        if (enc.size() > cap) { SetResult(0); return; }
+        GuestWrite(buf, enc.data(), enc.size());
         SetResult(1);
     });
 
@@ -611,28 +658,46 @@ void SapShims::RegisterPlatformServices() {
     // ── dlopen / dlsym ────────────────────────────────────────────────────────
     AddFunction("_dlopen", [this]() {
         std::string path = GuestReadCString(Arg(0));
-        if (path == kCoreFPDlPath) { SetResult(kFakeHandle); return; }
-        auto it = dylibs_.find(path);
+        uint64_t    handle;
+        const char* how;
+        if (path == kCoreFPDlPath) {
+            // CoreFP uses a sentinel handle; its symbols resolve via coreExports_
+            // (the dlsym fallback), NOT via a registered dylib.
+            handle = kFakeHandle; how = "CoreFP-sentinel";
+        } else {
+            auto it = dylibs_.find(path);
+            handle = (it != dylibs_.end()) ? it->second.handle : 0;
+            how    = (it != dylibs_.end()) ? "dylib" : "NULL";
+        }
         if (traceUnknown_)
-            std::fprintf(stderr, "[shim] dlopen(%s) -> %s\n", path.c_str(),
-                         it != dylibs_.end() ? "ok" : "NULL");
-        SetResult(it != dylibs_.end() ? it->second.handle : 0);
+            std::fprintf(stderr, "[dlopen] %s -> %#llx (%s)\n",
+                         path.c_str(), (unsigned long long)handle, how);
+        SetResult(handle);
     });
     AddFunction("_dlsym", [this]() {
         // arg0=handle, arg1=name — prepend '_' (Mach-O symbol convention)
         uint64_t    handle = Arg(0);
         std::string name   = "_" + GuestReadCString(Arg(1));
+        uint64_t    addr   = 0;
+        const char* src    = "NULL";
+        bool        matched = false;
         for (auto& [path, lib] : dylibs_) {
             if (lib.handle != handle) continue;
+            matched = true;
             auto e = lib.exports.find(name);
-            if (traceUnknown_)
-                std::fprintf(stderr, "[shim] dlsym(%s, %s) -> %s\n", path.c_str(), name.c_str(),
-                             e != lib.exports.end() ? "ok" : "NULL");
-            SetResult(e != lib.exports.end() ? e->second : 0);
-            return;
+            if (e != lib.exports.end()) { addr = e->second; src = "dylib"; }
+            else                        { src = "dylib-miss"; }
+            break;
         }
-        auto it = coreExports_.find(name);
-        SetResult(it != coreExports_.end() ? it->second : 0);
+        if (!matched) {
+            auto it = coreExports_.find(name);
+            if (it != coreExports_.end()) { addr = it->second; src = "coreExports"; }
+        }
+        if (traceUnknown_)
+            std::fprintf(stderr, "[dlsym] h=%#llx %s -> %#llx (%s)\n",
+                         (unsigned long long)handle, name.c_str(),
+                         (unsigned long long)addr, src);
+        SetResult(addr);
     });
 
     // ── gettimeofday ──────────────────────────────────────────────────────────
@@ -641,6 +706,15 @@ void SapShims::RegisterPlatformServices() {
         auto now = std::chrono::system_clock::now();
         auto secs = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
         auto usecs = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count() % 1'000'000;
+        // TEST HOOK: pin wall-clock to IPATOOL_FAKE_EPOCH (unix seconds) if set.
+        // Lets us check whether Catalina CoreFP's init rejects an expired
+        // certificate/credential (2019 assets run in 2026) without a rebuild.
+        if (const char* fe = std::getenv("IPATOOL_FAKE_EPOCH"); fe && *fe) {
+            secs  = static_cast<long long>(std::strtoll(fe, nullptr, 10));
+            usecs = 0;
+            if (traceUnknown_)
+                std::fprintf(stderr, "[time] gettimeofday pinned to epoch %lld\n", (long long)secs);
+        }
         if (tvAddr) {
             uint8_t tv[16] = {};
             uint64_t s64 = static_cast<uint64_t>(secs);
@@ -668,7 +742,13 @@ void SapShims::RegisterPlatformServices() {
     // ── pthread_once ─────────────────────────────────────────────────────────
     // When control != 0: mark done, push initializer as fake return address
     // so when this shim's RET fires, execution goes to initializer.
-    AddFunction("_pthread_once", [this]() {
+    // Trampoline: forces EAX=0 then returns to the real caller. pthread_once must
+    // return 0 to its caller regardless of what the initializer leaves in EAX;
+    // without this, the initializer's last result leaks out and callers that do
+    // `test eax,eax` after pthread_once (e.g. AMS _XtCqEf5X) wrongly see failure.
+    uint64_t onceRet0 = AddFunction("$pthread_once_ret0", [this]() { SetResult(0); });
+
+    AddFunction("_pthread_once", [this, onceRet0]() {
         uint64_t control     = Arg(0);
         uint64_t initializer = Arg(1);
 
@@ -677,13 +757,15 @@ void SapShims::RegisterPlatformServices() {
 
         GuestWrite64(control, 0);  // mark as done
 
-        // Push initializer onto guest stack — when this stub's RET fires,
-        // it will jump to initializer(). Initializer's RET returns to the
-        // original caller of pthread_once.
+        // Guest did `call pthread_once`, so [rsp] = real caller. Build a stack so
+        // control flows: this stub's RET → initializer → (its RET) → onceRet0
+        // trampoline (sets EAX=0) → (its RET) → real caller.
         uint64_t rsp = 0;
         UC_CHECK(uc_reg_read(uc_, UC_X86_REG_RSP, &rsp), "read RSP");
-        rsp -= 8;
-        GuestWrite64(rsp, initializer);
+        // caller already sits at [rsp]; after rsp-=16 it lands at [rsp+16].
+        rsp -= 16;
+        GuestWrite64(rsp,     initializer);  // RET here first
+        GuestWrite64(rsp + 8, onceRet0);     // then the EAX=0 trampoline
         UC_CHECK(uc_reg_write(uc_, UC_X86_REG_RSP, &rsp), "write RSP");
 
         SetResult(0);
@@ -739,6 +821,46 @@ void SapShims::RegisterPlatformServices() {
         if (lenAddr) GuestWrite64(lenAddr, 0);
         SetResult(0);
     });
+
+    // ── sysconf ────────────────────────────────────────────────────────────────
+    // Catalina CoreFP queries the page size (to round mmap lengths) before
+    // allocating scratch buffers. Returning 0 (the default stub) breaks that math.
+    AddFunction("_sysconf", [this]() {
+        switch (static_cast<int>(Arg(0))) {
+            case 29: SetResult(0x1000);  return;  // _SC_PAGESIZE / _SC_PAGE_SIZE
+            case 57: case 58: SetResult(1); return; // _SC_NPROCESSORS_CONF/_ONLN
+            default: SetResult(0); return;
+        }
+    });
+
+    // ── mmap / munmap ───────────────────────────────────────────────────────────
+    // Catalina CoreFP mmap()s its scratch/working buffers instead of malloc()ing
+    // them (then memset_chk's the region). The default stub returned 0, so the
+    // memset wrote through a null pointer → UC_ERR_WRITE_UNMAPPED. Back the
+    // mapping with the guest heap: HeapAlloc hands out zero-filled, already-mapped
+    // RW memory, which satisfies MAP_ANON's zero-fill contract for free. A
+    // file-backed mapping (fd == CoreFP.icxs) is materialised by copying the blob.
+    //   mmap(addr, len, prot, flags, fd, offset)
+    AddAliases({"_mmap", "_mmap$UNIX2003"}, [this]() {
+        uint64_t len = Arg(1);
+        int      fd  = static_cast<int>(static_cast<int32_t>(Arg(4)));
+        uint64_t off = Arg(5);
+        if (len == 0 || len > kMaxGuestTransfer) { SetResult(UINT64_MAX); return; } // MAP_FAILED
+        uint64_t addr = HeapAlloc(len);
+        if (fd == static_cast<int>(kCoreFPFile) && !icxs_.empty()) {
+            size_t avail = off < icxs_.size() ? icxs_.size() - static_cast<size_t>(off) : 0;
+            size_t n     = std::min<size_t>(avail, static_cast<size_t>(len));
+            if (n) GuestWrite(addr, icxs_.data() + static_cast<size_t>(off), n);
+        }
+        SetResult(addr);
+    });
+    // Free only exact mmap() allocations; tolerate partial/unknown unmaps so a
+    // sub-range munmap can't throw "free unknown pointer".
+    AddAliases({"_munmap", "_munmap$UNIX2003"}, [this]() {
+        uint64_t addr = Arg(0);
+        if (allocations_.count(addr)) HeapFree(addr);
+        SetResult(0);
+    });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -757,8 +879,20 @@ void SapShims::RegisterFileServices() {
         std::string raw  = GuestReadCString(Arg(0));
         uint32_t    flag = static_cast<uint32_t>(Arg(1));
 
-        if (raw == kIcxsPath) {
+        // Serve the CoreFP.icxs credential blob regardless of the relative path
+        // the loader uses: 10.9 CoreFP opens "./../CoreFP.icxs", Catalina CoreFP
+        // opens "./CoreFP.icxs". Match on the basename so both hit the in-memory
+        // blob (fd = kCoreFPFile) instead of falling through to the VFS → ENOENT.
+        auto isIcxs = [](const std::string& s) {
+            static const std::string suf = "CoreFP.icxs";
+            return s.size() >= suf.size() &&
+                   s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+        };
+        if (raw == kIcxsPath || isIcxs(raw)) {
             icxsOffset_ = 0;
+            if (traceUnknown_)
+                std::fprintf(stderr, "[icxs] open(%s) -> fd %llu, blob %zu bytes\n",
+                             raw.c_str(), (unsigned long long)kCoreFPFile, icxs_.size());
             SetResult(kCoreFPFile);
             return;
         }
@@ -788,6 +922,9 @@ void SapShims::RegisterFileServices() {
             size_t rem   = icxs_.size() - icxsOffset_;
             size_t nread = std::min(rem, static_cast<size_t>(req));
             if (nread) GuestWrite(buf, icxs_.data() + icxsOffset_, nread);
+            if (traceUnknown_)
+                std::fprintf(stderr, "[icxs] read req=%llu off=%zu -> %zu (rem now %zu)\n",
+                             (unsigned long long)req, icxsOffset_, nread, rem - nread);
             icxsOffset_ += nread;
             SetResult(nread);
             return;

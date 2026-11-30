@@ -8,6 +8,7 @@
 #include <cstring>
 #include "compat_format.h"
 #include <random>
+#include <set>
 #include <stdexcept>
 
 // x86-64 SysV arg registers — same as SapMachine
@@ -30,113 +31,7 @@ static inline void UCK(uc_err e, const char* w) {
 static inline uint64_t AlignUp(uint64_t v, uint64_t a) { return (v+a-1)&~(a-1); }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  Create
-// ═══════════════════════════════════════════════════════════════════════════
-
-std::unique_ptr<StoreAgentMachine> StoreAgentMachine::Create(
-    std::vector<uint8_t> coreFP,
-    std::vector<uint8_t> commerceCore,
-    std::vector<uint8_t> commerceKit,
-    std::vector<uint8_t> coreFPIcxs,
-    std::vector<uint8_t> storeAgent,
-    std::vector<uint8_t> coreADI)
-{
-    auto m = std::unique_ptr<StoreAgentMachine>(new StoreAgentMachine());
-
-    // 1. Unicorn x86-64
-    UCK(uc_open(UC_ARCH_X86, UC_MODE_64, &m->uc_), "uc_open");
-
-    // 2. Map memory regions
-    for (auto [addr, size] : std::initializer_list<std::pair<uint64_t,uint64_t>>{
-        { kReturnAddr,  kPageSize    },
-        { kScratchBase, kScratchSize },
-        { kHeapBase,    kHeapSize    },
-        { kStackBase,   kStackSize   },
-    }) UCK(uc_mem_map(m->uc_, addr, size, UC_PROT_ALL), "map region");
-
-    uint8_t hlt = 0xF4;
-    UCK(uc_mem_write(m->uc_, kReturnAddr, &hlt, 1), "write HLT");
-
-    // 3. Open all images
-    auto imgCoreFP       = MachImage::Open("CoreFP",       std::move(coreFP));
-    auto imgCommerceCore = MachImage::Open("CommerceCore", std::move(commerceCore));
-    auto imgCommerceKit  = MachImage::Open("CommerceKit",  std::move(commerceKit));
-    auto imgAgent        = MachImage::Open("storeagent",   std::move(storeAgent));
-    std::unique_ptr<MachImage> imgCoreADI;
-    if (!coreADI.empty())
-        imgCoreADI = MachImage::Open("CoreADI", std::move(coreADI));
-
-    // 4. CoreFP named exports for the shim resolver
-    static const char* kCoreFPExportNames[] = {
-        "_WIn9UJ86JKdV4dM", "_X46O5IeS",    "_YlCJ3lg",
-        "_dku592fbFAj",     "_fdjkDSAFjklaf2s", "_lxpgvVMLd0S7uRl",
-    };
-    std::unordered_map<std::string, uint64_t> coreExports;
-    for (const char* n : kCoreFPExportNames) {
-        try { coreExports[n] = imgCoreFP->Export(n, kCoreFPBase); } catch (...) {}
-    }
-    try { coreExports["_get_mac_address"] =
-              imgCommerceCore->Export("_get_mac_address", kCommerceBase); } catch (...) {}
-
-    // 5. Shims — reuse SapShims infrastructure
-    m->shims_ = std::make_unique<SapShims>(m->uc_, std::move(coreExports), std::move(coreFPIcxs));
-    m->shims_->SetHeap(kHeapBase, kHeapSize);
-
-    // 6. Resolver
-    auto resolver = [&](std::string_view name) -> uint64_t {
-        // storeagent-specific zero-return aliases (from storeagent.go)
-        static const char* kAgentAliases[] = {
-            "_pthread_rwlock_rdlock", "_pthread_rwlock_rdlock$UNIX2003",
-            "_pthread_mutex_init",    "_pthread_mutex_destroy",
-            "_pthread_rwlock_destroy",
-        };
-        for (const char* a : kAgentAliases)
-            if (name == a) return m->shims_->Resolve(name); // already zero-return in shims
-        return m->shims_->Resolve(name);
-    };
-
-    // 7. Relocate all images
-    imgCoreFP      ->Relocate(kCoreFPBase,   resolver);
-    imgCommerceCore->Relocate(kCommerceBase, resolver);
-    imgCommerceKit ->Relocate(kKitBase,      resolver);
-    imgAgent       ->Relocate(kAgentBase,    resolver);
-    if (imgCoreADI)
-        imgCoreADI ->Relocate(kCoreADIBase,  resolver);
-
-    // 8. Load into Unicorn
-    imgCoreFP      ->Load(m->uc_);
-    imgCommerceCore->Load(m->uc_);
-    imgCommerceKit ->Load(m->uc_);
-    imgAgent       ->Load(m->uc_);
-
-    // 8b. CoreADI — reachable only through storeagent's dlopen/dlsym
-    if (imgCoreADI) {
-        imgCoreADI->Load(m->uc_);
-        std::unordered_map<std::string, uint64_t> adiExports;
-        for (const char* n : { "_cvu8io98wun", "_vdfut768ig" })
-            adiExports[n] = imgCoreADI->Export(n, kCoreADIBase);   // throws if missing
-        m->shims_->RegisterDylib(kCoreADIPath, std::move(adiExports));
-        m->shims_->SetVirtualRoots({ kAdiVirtualRoot, kSCInfoVirtualRoot });
-
-        // Fresh identity until ImportAdiState() replaces it.
-        std::array<uint8_t, 16> uuid{};
-        std::random_device rd;
-        for (auto& b : uuid) b = static_cast<uint8_t>(rd());
-        uuid[6] = static_cast<uint8_t>((uuid[6] & 0x0F) | 0x40);   // RFC 4122 v4
-        uuid[8] = static_cast<uint8_t>((uuid[8] & 0x3F) | 0x80);
-        m->shims_->SetHostUUID(uuid);
-        m->hostUUID_  = uuid;
-        m->adiLoaded_ = true;
-    }
-
-    // FairPlayDisposeStorage — frees buffers returned by FairPlay (kbsync)
-    try { m->FairPlayDisposeStorage = imgCommerceKit->Export("_jEHf8Xzsv8K", kKitBase); } catch (...) {}
-
-    return m;
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-//  CreateFromAMS  (Catalina 10.15 asset set) — SCAFFOLD
+//  CreateFromAMS  (Catalina 10.15 asset set)
 // ═══════════════════════════════════════════════════════════════════════════
 //
 //  AppleMediaServices replaces storeagent + CommerceKit + CommerceCore: it
@@ -190,11 +85,18 @@ std::unique_ptr<StoreAgentMachine> StoreAgentMachine::CreateFromAMS(
     auto imgCoreFP  = MachImage::Open("CoreFP",             std::move(coreFP));
     auto imgCoreADI = MachImage::Open("CoreADI",            std::move(coreADI));
 
-    // 4. Static-import resolver: AMS links libSystem/ObjC/CF/IOKit/... — all via
-    //    SapShims. CoreFP/CoreADI are NOT static-linked here (dlopen'd below),
-    //    so the static export table starts empty.
-    std::unordered_map<std::string, uint64_t> staticExports;
-    m->shims_ = std::make_unique<SapShims>(m->uc_, std::move(staticExports), std::move(coreFPIcxs));
+    // 4. Static-import resolver. AMS links libSystem/ObjC/CF/IOKit/... via SapShims.
+    //    CoreFP is special: the _dlopen shim returns a SENTINEL handle for the
+    //    CoreFP path (kCoreFPDlPath), so CoreFP's symbols are resolved through the
+    //    coreExports_ fallback in _dlsym — NOT through a registered dylib. Mirror
+    //    the Mavericks Create() and seed coreExports_ with CoreFP's 6 exports here,
+    //    otherwise every dlsym(CoreFP, …) returns NULL and GlobalInit fails -42408.
+    std::unordered_map<std::string, uint64_t> coreExports;
+    for (const char* n : { cat::corefp::Export1, cat::corefp::Export2,
+                           cat::corefp::Export3, cat::corefp::Export4,
+                           cat::corefp::Export5, cat::corefp::Export6 })
+        coreExports[n] = imgCoreFP->Export(n, kCoreFPBase);
+    m->shims_ = std::make_unique<SapShims>(m->uc_, std::move(coreExports), std::move(coreFPIcxs));
     m->shims_->SetHeap(kHeapBase, kHeapSize);
 
     auto resolver = [&](std::string_view name) -> uint64_t {
@@ -209,19 +111,14 @@ std::unique_ptr<StoreAgentMachine> StoreAgentMachine::CreateFromAMS(
     imgCoreFP->Load(m->uc_);
     imgCoreADI->Load(m->uc_);
 
-    // 6. Register the dlopen'able dylibs AMS resolves at runtime (CoreADI + CoreFP)
+    // 6. Register CoreADI as a dlopen'able dylib. It uses a real handle (its path
+    //    is NOT the CoreFP sentinel), so dlsym matches it by handle in dylibs_.
+    //    (CoreFP is handled via coreExports_ above, not here — see step 4.)
     {
         std::unordered_map<std::string, uint64_t> adiExports;
         for (const char* n : { cat::coreadi::Worker, cat::coreadi::Second })
             adiExports[n] = imgCoreADI->Export(n, kCoreADIBase);
         m->shims_->RegisterDylib(kCoreADIPath, std::move(adiExports));
-
-        std::unordered_map<std::string, uint64_t> fpExports;
-        for (const char* n : { cat::corefp::Export1, cat::corefp::Export2,
-                               cat::corefp::Export3, cat::corefp::Export4,
-                               cat::corefp::Export5, cat::corefp::Export6 })
-            fpExports[n] = imgCoreFP->Export(n, kCoreFPBase);
-        m->shims_->RegisterDylib(kCoreFPPath, std::move(fpExports));
     }
     m->shims_->SetVirtualRoots({ kAdiVirtualRoot, kSCInfoVirtualRoot });
 

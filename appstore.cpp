@@ -413,8 +413,8 @@ static std::vector<uint8_t> load_sap_asset(const char* name) {
         { "CommerceCore", _binary_CommerceCore_start, _binary_CommerceCore_end },
         { "CommerceKit",  _binary_CommerceKit_start,  _binary_CommerceKit_end  },
         { "CoreFP.icxs",  _binary_CoreFP_icxs_start,  _binary_CoreFP_icxs_end  },
-        { "storeagent",   _binary_storeagent_start,   _binary_storeagent_end   },
         { "CoreADI",      _binary_CoreADI_start,      _binary_CoreADI_end      },
+        { "AppleMediaServices", _binary_AppleMediaServices_start, _binary_AppleMediaServices_end },
     };
     for (auto& e : kEmbed) {
         if (std::strcmp(e.name, name) == 0 && e.start && e.end > e.start)
@@ -427,8 +427,8 @@ static std::vector<uint8_t> load_sap_asset(const char* name) {
         { "CommerceCore", IDR_SAP_COMMERCECORE  },
         { "CommerceKit",  IDR_SAP_COMMERCEKIT   },
         { "CoreFP.icxs",  IDR_SAP_COREFP_ICXS  },
-        { "storeagent",   IDR_SAP_STOREAGENT    },
         { "CoreADI",      IDR_SAP_COREADI       },
+        { "AppleMediaServices", IDR_SAP_APPLEMEDIASERVICES },
     };
     for (auto& e : kMap) {
         if (std::strcmp(e.name, name) == 0) {
@@ -1170,12 +1170,11 @@ AppStore::DownloadOutput AppStore::download(const Account& acc,
             if (m_debug)
                 fprintf(stderr, "[DEBUG] macOS pkg encrypted, dpInfo=%zu bytes\n", dpInfo.size());
             auto hardwareID = SapSigner::LocalHardwareID();
-            auto machine = StoreAgentMachine::Create(
+            auto machine = StoreAgentMachine::CreateFromAMS(
+                load_sap_asset("AppleMediaServices"),
                 load_sap_asset("CoreFP"),
-                load_sap_asset("CommerceCore"),
-                load_sap_asset("CommerceKit"),
                 load_sap_asset("CoreFP.icxs"),
-                load_sap_asset("storeagent")
+                load_sap_asset("CoreADI")
             );
             uint32_t gctx    = machine->InitializeGlobal(hardwareID);
             uint64_t session = machine->InitializeSession(gctx, dpInfo);
@@ -1817,12 +1816,16 @@ std::vector<uint8_t> AppStore::generate_kbsync(uint64_t dsid) {
         fprintf(stderr, "[DEBUG] kbsync: generating via FairPlay emulation, "
                         "this can take up to a minute...\n");
 
-    auto machine = StoreAgentMachine::Create(
+    // Catalina asset set: AppleMediaServices is the FairPlay agent (it dlopen()s
+    // CoreADI + CoreFP and carries the ADI/FairPlay workers as local symbols,
+    // resolved by name in CreateFromAMS). The old Create() paired the *Mavericks*
+    // storeagent with whatever CoreFP was on disk — mixing it with the Catalina
+    // CoreFP/icxs is a cross-version mismatch and fails GlobalInit with -42408.
+    auto machine = StoreAgentMachine::CreateFromAMS(
+        load_sap_asset("AppleMediaServices"),
         load_sap_asset("CoreFP"),
-        load_sap_asset("CommerceCore"),
-        load_sap_asset("CommerceKit"),
         load_sap_asset("CoreFP.icxs"),
-        load_sap_asset("storeagent"));
+        load_sap_asset("CoreADI"));
 
     uint32_t ctx = machine->InitializeGlobal(hardwareID);
     if (m_debug)
@@ -1937,13 +1940,11 @@ StoreAgentMachine& AppStore::adi_machine() {
     if (m_adi) return *m_adi;
 
     auto t0 = std::chrono::steady_clock::now();
-    prov_log("starting storeagent + CoreADI emulator (FairPlay init is deferred until needed)...");
-    m_adi = StoreAgentMachine::Create(
+    prov_log("starting AppleMediaServices + CoreADI emulator (FairPlay init is deferred until needed)...");
+    m_adi = StoreAgentMachine::CreateFromAMS(
+        load_sap_asset("AppleMediaServices"),
         load_sap_asset("CoreFP"),
-        load_sap_asset("CommerceCore"),
-        load_sap_asset("CommerceKit"),
         load_sap_asset("CoreFP.icxs"),
-        load_sap_asset("storeagent"),
         load_sap_asset("CoreADI"));
 
     // Saved state first: FairPlay's global init reads the SC Info keybag.
