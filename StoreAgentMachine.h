@@ -107,6 +107,14 @@ public:
     struct AdiSyncResult { std::vector<uint8_t> clientData; std::vector<uint8_t> machineId; };
     AdiSyncResult AdiSynchronize(uint64_t dsid, std::span<const uint8_t> serverData);
 
+    // IDMS routing info (X-Apple-I-MD-RINFO). CoreADI persists it to adi.pb, so
+    // set it once from the server-provided RINFO and read it back thereafter —
+    // no need to hardcode a .gsaid value on the Catalina path.
+    //   +[AKADIProxy setIDMSRoutingInfo:forDSID:] → ADISetIDMSRouting(dsid, rinfo)
+    //   +[AKADIProxy getIDMSRoutingInfo:forDSID:] → ADIGetIDMSRouting(dsid, &rinfo)
+    int32_t  AdiSetIDMSRouting(uint64_t dsid, uint64_t routingInfo);
+    uint64_t AdiGetIDMSRouting(uint64_t dsid, int32_t* status = nullptr);
+
     // syncState from the md-sync-machine reply (sent as X-Apple-MD-S). Kept in
     // the exported ADI state, outside the guest-visible virtual roots.
     std::vector<uint8_t> GetSyncState() const;
@@ -170,6 +178,8 @@ private:
     uint64_t ADIOTPRequest        = 0; // _qi864985u0
     uint64_t ADIProvisioningErase = 0; // _p435tmhbla
     uint64_t ADISynchronize       = 0; // _tn46gtiuhw
+    uint64_t ADISetIDMSRouting    = 0; // _gJa8aF901k  (dsid, routingInfo)
+    uint64_t ADIGetIDMSRouting    = 0; // _jkag7Bg01u  (dsid, uint64* out)
     // Host-side slot for syncState inside the virtual-file map (not under a
     // virtual root, so guest code never sees it).
     static constexpr const char* kSyncStatePath = "/ipatool/adi-sync-state";

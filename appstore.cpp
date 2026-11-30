@@ -1858,6 +1858,10 @@ void prov_log(const std::string& s) {
 
 std::string dsid_str(uint64_t dsid) {
     if (dsid == kAnonAdiDSID) return "-1 (anonymous)";
+    // anisette pseudo-DSIDs (e.g. -2 for the GSA machine) read as huge unsigned
+    // values; show them signed. Real account DSIDs are positive and print as-is.
+    if (static_cast<int64_t>(dsid) < 0)
+        return std::to_string(static_cast<int64_t>(dsid));
     return std::to_string(dsid);
 }
 
@@ -3674,7 +3678,10 @@ AnisetteData AppStore::gsa_anisette() {
     a.otp           = SapBase64::Encode(otp->otp);
     a.machineID     = SapBase64::Encode(otp->machineID);
     a.localUserUUID = lu;
-    a.routingInfo   = std::to_string(m_gsaRinfo);
+    // Prefer the RINFO CoreADI persisted in adi.pb; fall back to the .gsaid copy.
+    uint64_t rinfo  = adi_machine().AdiGetIDMSRouting(kGsaMachineDSID);
+    if (rinfo == 0) rinfo = m_gsaRinfo;
+    a.routingInfo   = std::to_string(rinfo);
     a.deviceID      = dev;
     a.clientInfo    = ANISETTE_CLIENT_INFO;
     a.serialNo      = make_fserial(get_guid());   // per-machine base64 serial (unique,
@@ -3732,8 +3739,13 @@ void AppStore::gsa_provision_machine(uint64_t dsid) {
     if (m_gsaRinfo == 0) throw IpaError("GSA provisioning: bad routing info");
 
     adi_machine().AdiEndProvisioning(sr.session, ptm, tk);
-    gsa_save_identity();   // persist RINFO beside the seed
-    adi_save();            // persist the ADI state — now carries DSID -2
+
+    // Hand RINFO to CoreADI so it persists inside adi.pb (Catalina GSA path).
+    int32_t rset = adi_machine().AdiSetIDMSRouting(dsid, m_gsaRinfo);
+    prov_log("GSA RINFO set in CoreADI (status=" + std::to_string(rset) + ")");
+
+    gsa_save_identity();   // also keep a copy beside the seed (fallback)
+    adi_save();            // persist the ADI state — now carries DSID -2 + RINFO
     prov_log("GSA provisioning complete (rinfo=" + std::to_string(m_gsaRinfo) + ")");
 }
 

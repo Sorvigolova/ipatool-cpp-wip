@@ -129,6 +129,8 @@ std::unique_ptr<StoreAgentMachine> StoreAgentMachine::CreateFromAMS(
     m->ADIOTPRequest          = imgAms->Symbol(cat::ams::ADIOTPRequest,          kAgentBase);
     m->ADIProvisioningErase   = imgAms->Symbol(cat::ams::ADIProvisioningErase,   kAgentBase);
     m->ADISynchronize         = imgAms->Symbol(cat::ams::ADISynchronize,         kAgentBase);
+    m->ADISetIDMSRouting      = imgAms->Symbol(cat::ams::ADISetIDMSRouting,      kAgentBase);
+    m->ADIGetIDMSRouting      = imgAms->Symbol(cat::ams::ADIGetIDMSRouting,      kAgentBase);
 
     m->FairPlayInitContext      = imgAms->Symbol(cat::ams::FairPlayInitContext,      kAgentBase);
     m->FairPlayCryptBegin       = imgAms->Symbol(cat::ams::FairPlayCryptBegin,       kAgentBase);
@@ -444,6 +446,29 @@ int32_t StoreAgentMachine::AdiErase(uint64_t dsid) {
     int32_t status = static_cast<int32_t>(Invoke(ADIProvisioningErase, { dsid }));
     ClearScratch();
     return status;
+}
+
+// IDMS routing info (RINFO). ABI from the AuthKit wrappers:
+//   +[AKADIProxy setIDMSRoutingInfo:forDSID:] → ADISetIDMSRouting(dsid, routingInfo)
+//   +[AKADIProxy getIDMSRoutingInfo:forDSID:] → ADIGetIDMSRouting(dsid, uint64* out)
+// routingInfo is passed/returned by value as a uint64. CoreADI persists it to adi.pb.
+int32_t StoreAgentMachine::AdiSetIDMSRouting(uint64_t dsid, uint64_t routingInfo) {
+    RequireADI();
+    int32_t status = static_cast<int32_t>(Invoke(ADISetIDMSRouting, { dsid, routingInfo }));
+    ClearScratch();
+    return status;
+}
+
+uint64_t StoreAgentMachine::AdiGetIDMSRouting(uint64_t dsid, int32_t* statusOut) {
+    RequireADI();
+    uint64_t outPtr = Scratch(8);
+    uint64_t zero = 0;
+    uc_mem_write(uc_, outPtr, &zero, sizeof(zero));   // default 0 if callee doesn't write
+    int32_t status = static_cast<int32_t>(Invoke(ADIGetIDMSRouting, { dsid, outPtr }));
+    if (statusOut) *statusOut = status;
+    uint64_t rinfo = (status == 0) ? GuestRead64(outPtr) : 0;
+    ClearScratch();
+    return rinfo;
 }
 
 StoreAgentMachine::AdiSyncResult

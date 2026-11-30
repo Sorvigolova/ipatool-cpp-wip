@@ -437,19 +437,25 @@ struct Args {
 };
 
 static Args parse_args(int argc, char** argv) {
+    // A token is the value of the preceding flag unless it looks like another
+    // flag. A leading '-' followed by a digit (e.g. "-2") is a negative number,
+    // i.e. a value — so "--dsid -2" parses correctly.
+    auto isValue = [](const char* t) {
+        return t[0] != '-' || (t[1] >= '0' && t[1] <= '9');
+    };
     Args a;
     for (int i = 1; i < argc; i++) {
         std::string s = argv[i];
         if (s.size() > 2 && s[0]=='-' && s[1]=='-') {
             std::string key = s.substr(2);
-            if (i+1 < argc && argv[i+1][0] != '-') {
+            if (i+1 < argc && isValue(argv[i+1])) {
                 a.flags[key] = argv[++i];
             } else {
                 a.flags[key] = "true";
             }
         } else if (s.size() == 2 && s[0]=='-') {
             std::string key(1, s[1]);
-            if (i+1 < argc && argv[i+1][0] != '-') {
+            if (i+1 < argc && isValue(argv[i+1])) {
                 a.flags[key] = argv[++i];
             } else {
                 a.flags[key] = "true";
@@ -1155,8 +1161,12 @@ static void cmd_kbsync(const Args& args) {
     uint64_t dsid = 0;
     try {
         size_t pos = 0;
-        dsid = std::stoull(dsidStr, &pos);
-        if (pos != dsidStr.size() || dsid == 0) throw std::invalid_argument("dsid");
+        // Signed parse so anisette pseudo-DSIDs (e.g. -2 for the GSA machine)
+        // work: stoll("-2") → -2, reinterpreted as the 0xFFFF...FE the ADI code
+        // expects. Real account DSIDs are positive and well within int64.
+        int64_t sdsid = std::stoll(dsidStr, &pos);
+        if (pos != dsidStr.size() || sdsid == 0) throw std::invalid_argument("dsid");
+        dsid = static_cast<uint64_t>(sdsid);
     } catch (const std::exception&) {
         print_red_err("Error: invalid DSID: " + dsidStr + "\n");
         exit(1);
