@@ -227,8 +227,8 @@ class SapMachine {
 public:
     // Catalina asset set. AppleMediaServices carries the four SAP workers as local
     // symbols (resolved BY NAME, see catalina_symbols.h) and dlopen()s CoreADI +
-    // CoreFP — the same agent CreateFromAMS uses for kbsync/FairPlay. Replaces the
-    // CommerceKit-based Create() above. hardwareID feeds the _get_mac_address shim.
+    // CoreFP — the same agent used for kbsync/FairPlay. hardwareID feeds the
+    // _get_mac_address shim.
     static std::unique_ptr<SapMachine> CreateFromAMS(
         std::vector<uint8_t> appleMediaServices,
         std::vector<uint8_t> coreFP,

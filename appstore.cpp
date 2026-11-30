@@ -1811,9 +1811,9 @@ std::vector<uint8_t> AppStore::generate_kbsync(uint64_t dsid) {
 
     // Catalina asset set: AppleMediaServices is the FairPlay agent (it dlopen()s
     // CoreADI + CoreFP and carries the ADI/FairPlay workers as local symbols,
-    // resolved by name in CreateFromAMS). The old Create() paired the *Mavericks*
-    // storeagent with whatever CoreFP was on disk — mixing it with the Catalina
-    // CoreFP/icxs is a cross-version mismatch and fails GlobalInit with -42408.
+    // resolved by name in CreateFromAMS). All four assets must come from the same
+    // Catalina set — mixing versions (e.g. a Mavericks agent with Catalina
+    // CoreFP/icxs) is a cross-version mismatch and fails GlobalInit with -42408.
     auto machine = StoreAgentMachine::CreateFromAMS(
         load_binary_asset("AppleMediaServices"),
         load_binary_asset("CoreFP"),

@@ -88,9 +88,9 @@ std::unique_ptr<StoreAgentMachine> StoreAgentMachine::CreateFromAMS(
     // 4. Static-import resolver. AMS links libSystem/ObjC/CF/IOKit/... via SapShims.
     //    CoreFP is special: the _dlopen shim returns a SENTINEL handle for the
     //    CoreFP path (kCoreFPDlPath), so CoreFP's symbols are resolved through the
-    //    coreExports_ fallback in _dlsym — NOT through a registered dylib. Mirror
-    //    the Mavericks Create() and seed coreExports_ with CoreFP's 6 exports here,
-    //    otherwise every dlsym(CoreFP, …) returns NULL and GlobalInit fails -42408.
+    //    coreExports_ fallback in _dlsym — NOT through a registered dylib. Seed
+    //    coreExports_ with CoreFP's 6 exports here, otherwise every
+    //    dlsym(CoreFP, …) returns NULL and GlobalInit fails -42408.
     std::unordered_map<std::string, uint64_t> coreExports;
     for (const char* n : { cat::corefp::Export1, cat::corefp::Export2,
                            cat::corefp::Export3, cat::corefp::Export4,
