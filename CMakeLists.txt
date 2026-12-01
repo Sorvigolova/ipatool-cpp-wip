@@ -4,8 +4,14 @@ cmake_minimum_required(VERSION 3.20)
 option(STATIC_BUILD "Build a static binary (Linux, macOS, and Windows)" OFF)
 
 if(STATIC_BUILD AND WIN32)
-    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>" CACHE STRING "")
-    message(STATUS "MSVC static CRT (MultiThreaded /MT) selected")
+    # Always the static RELEASE CRT (/MT), in Debug too. The third-party deps
+    # (mbedtls/unicorn/curl via ExternalProject) are always built Release (/MT),
+    # so a Debug app on /MTd would drag in the release libcmt and fail to resolve
+    # the debug-heap symbols (_malloc_dbg, _CrtDbgReport, …) its debug STL needs.
+    # Matching /MT in both configs lets Debug link; it still builds unoptimised
+    # with /Zi debug info, only without the debug-CRT heap tracking.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded" CACHE STRING "")
+    message(STATUS "MSVC static CRT (MultiThreaded /MT, both configs) selected")
     # Must be set before find_package so vcpkg resolves static libraries
     if(NOT DEFINED VCPKG_TARGET_TRIPLET)
         set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "vcpkg triplet")
