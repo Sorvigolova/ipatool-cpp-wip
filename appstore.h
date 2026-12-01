@@ -154,7 +154,7 @@ public:
 public:
     void set_debug(bool v); // also enables SapSigner HTTP dumps
 
-    // ── Store AMD (anisette) — 10.9 CoreADI under storeagent emulation ───────
+    // ── Store AMD (anisette) — 10.9 CoreADI via the AMS agent ───────
     // Native authentication (bag.xml?guid=&ix=6 → /auth/v1/native) and the
     // commerce download/purchase requests carry X-Apple-AMD / X-Apple-AMD-M
     // once the anonymous DSID (-1) is provisioned. The server drives it:
@@ -167,7 +167,7 @@ public:
     // --debug prints the exchange as "[ADI] …" lines.
 
     // ── kbsync ────────────────────────────────────────────────────────────────
-    // Generates the kbsync blob for an account DSID by running storeagent's
+    // Generates the kbsync blob for an account DSID by running the agent's
     // FairPlayInitContext + FairPlayKeybagSyncData under the
     // emulator. Local only — no request is sent to Apple. Throws on failure.
     std::vector<uint8_t> generate_kbsync(uint64_t dsid);

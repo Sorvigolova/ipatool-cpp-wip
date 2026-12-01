@@ -744,13 +744,9 @@ Account AppStore::login(const std::string& email,
         sapCfg.version        = bag.sapVersion;
         sapCfg.hardwareID     = bag.hardwareID;
 
-        signer = SapSigner::Create(
-            sapCfg,
-            load_binary_asset("AppleMediaServices"),
-            load_binary_asset("CoreFP"),
-            load_binary_asset("CoreFP.icxs"),
-            load_binary_asset("CoreADI")
-        );
+        // Share AppStore's one CryptoEngine (FairPlay/ADI) — SAP runs on it too,
+        // so no second AppleMediaServices+CoreFP emulator is loaded.
+        signer = SapSigner::Create(sapCfg, engine());
     } catch (const std::exception& e) {
         throw IpaError(std::string("failed to initialize SAP signer: ") + e.what());
     }
@@ -1161,7 +1157,7 @@ AppStore::DownloadOutput AppStore::download(const Account& acc,
                 if (ec) throw IpaError("failed to save pkg: " + ec.message());
             }
         } else {
-            // Encrypted — StoreAgent decrypt
+            // Encrypted — FairPlay decrypt
             if (m_debug)
                 fprintf(stderr, "[DEBUG] macOS pkg encrypted, dpInfo=%zu bytes\n", dpInfo.size());
             auto hardwareID = SapSigner::LocalHardwareID();
@@ -1942,7 +1938,8 @@ CryptoEngine& AppStore::engine() {
         load_binary_asset("AppleMediaServices"),
         load_binary_asset("CoreFP"),
         load_binary_asset("CoreFP.icxs"),
-        load_binary_asset("CoreADI"));
+        load_binary_asset("CoreADI"),
+        SapSigner::LocalHardwareID());  // seeds _get_mac_address so SAP can share this engine
 
     // Saved state first: FairPlay's global init reads the SC Info keybag.
     if (!m_adiStatePath.empty()) {
@@ -2037,7 +2034,7 @@ void AppStore::prov_add_md(std::map<std::string, std::string>& hdrs, uint64_t ds
         }
         hdrs[m_mdFamily]        = SapBase64::Encode(otp->otp);
         hdrs[m_mdFamily + "-M"] = SapBase64::Encode(otp->machineID);
-        // storeagent appends the last machine-sync result to every MD set.
+        // the agent appends the last machine-sync result to every MD set.
         const auto sync = m.GetSyncState();
         if (!sync.empty()) hdrs[m_mdFamily + "-S"] = SapBase64::Encode(sync);
         prov_log(std::string(label) + ": DSID " + dsid_str(dsid) + " provisioned -> sending " +
@@ -2092,7 +2089,7 @@ bool AppStore::prov_handle(const char* label, const HttpResponse& res, uint64_t 
             prov_log("SM: ADI sync OK - clientData " + std::to_string(sync.clientData.size()) +
                      " B, machineId " + std::to_string(sync.machineId.size()) + " B");
 
-            // Body exactly as storeagent builds it: {clientData, machineId, dsId}.
+            // Body exactly as the agent builds it: {clientData, machineId, dsId}.
             PlistDict p;
             p["clientData"] = PlistValue::makeString(SapBase64::Encode(sync.clientData));
             p["machineId"]  = PlistValue::makeString(SapBase64::Encode(sync.machineId));
@@ -2169,7 +2166,7 @@ bool AppStore::prov_handle(const char* label, const HttpResponse& res, uint64_t 
                  " bytes, session " + std::to_string(start.session));
 
         // Anonymous finish (DSID -1): {clientData, guid}. Only an account
-        // DSID gets the 10.9 storeagent extras (kbsync, dsId).
+        // DSID gets the 10.9 agent extras (kbsync, dsId).
         PlistDict p;
         p["clientData"] = PlistValue::makeString(SapBase64::Encode(start.clientData));
         p["guid"]       = PlistValue::makeString(guid);

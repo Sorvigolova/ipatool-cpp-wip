@@ -176,7 +176,7 @@ CryptoEngine::~CryptoEngine() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 uint64_t CryptoEngine::Invoke(uint64_t fn, std::initializer_list<uint64_t> args) {
-    if (!fn) throw std::runtime_error("StoreAgent entry point is zero");
+    if (!fn) throw std::runtime_error("entry point is zero");
 
     shims_->BeforeInvoke();
 
@@ -223,7 +223,7 @@ uint64_t CryptoEngine::Invoke(uint64_t fn, std::initializer_list<uint64_t> args)
 uint64_t CryptoEngine::Scratch(const void* data, uint64_t len) {
     uint64_t reserved = AlignUp(std::max(len, uint64_t(1)), 16);
     if (scratchCursor_ + reserved > kScratchSize)
-        throw std::runtime_error("StoreAgent scratch exhausted");
+        throw std::runtime_error("scratch exhausted");
     uint64_t addr = kScratchBase + scratchCursor_;
     scratchCursor_ += reserved;
     if (data && len) UCK(uc_mem_write(uc_, addr, data, len), "scratch write");
@@ -255,7 +255,7 @@ uint32_t CryptoEngine::GuestRead32(uint64_t addr) {
 
 /*static*/ std::vector<uint8_t> CryptoEngine::HardwareBlock(std::span<const uint8_t> id) {
     if (id.empty() || id.size() > 20)
-        throw std::runtime_error("StoreAgent hardware ID must be 1-20 bytes");
+        throw std::runtime_error("hardware ID must be 1-20 bytes");
     std::vector<uint8_t> block(24, 0);
     uint32_t sz = static_cast<uint32_t>(id.size());
     std::memcpy(block.data(),     &sz,       4);
@@ -289,16 +289,16 @@ uint32_t CryptoEngine::InitializeGlobal(std::span<const uint8_t> hardwareID) {
     ClearScratch();
 
     if (status != 0)
-        throw std::runtime_error(ipt::format("StoreAgent GlobalInit returned {}", status));
+        throw std::runtime_error(ipt::format("FairPlay GlobalInit returned {}", status));
     if (!ctx)
-        throw std::runtime_error("StoreAgent GlobalInit returned null context");
+        throw std::runtime_error("FairPlay GlobalInit returned null context");
     return ctx;
 }
 
 uint64_t CryptoEngine::InitializeSession(uint32_t globalCtx,
                                                std::span<const uint8_t> dpInfo) {
     if (dpInfo.empty())
-        throw std::runtime_error("StoreAgent dpInfo is empty");
+        throw std::runtime_error("dpInfo is empty");
 
     uint64_t dpAddr     = Scratch(dpInfo.data(), dpInfo.size());
     uint64_t cryptRefField  = Scratch(8); // uint64 out-param
@@ -315,9 +315,9 @@ uint64_t CryptoEngine::InitializeSession(uint32_t globalCtx,
     ClearScratch();
 
     if (status != 0)
-        throw std::runtime_error(ipt::format("StoreAgent SessionInit returned {}", status));
+        throw std::runtime_error(ipt::format("FairPlay SessionInit returned {}", status));
     if (!cryptRef)
-        throw std::runtime_error("StoreAgent SessionInit returned null cryptRef");
+        throw std::runtime_error("FairPlay SessionInit returned null cryptRef");
     return cryptRef;
 }
 
@@ -343,7 +343,7 @@ void CryptoEngine::DecryptChunk(uint64_t cryptRef, std::span<uint8_t> data) {
 
     if (status != 0) {
         ClearScratch();
-        throw std::runtime_error(ipt::format("StoreAgent decrypt returned {}", status));
+        throw std::runtime_error(ipt::format("FairPlay decrypt returned {}", status));
     }
 
     // Read decrypted bytes back to host
@@ -360,16 +360,16 @@ void CryptoEngine::CloseSession(uint64_t cryptRef) {
     int32_t st = static_cast<int32_t>(Invoke(FairPlayCryptEndAll, { cryptRef }));
     ClearScratch();
     if (st != 0)
-        throw std::runtime_error(ipt::format("StoreAgent CloseSession returned {}", st));
+        throw std::runtime_error(ipt::format("FairPlay CloseSession returned {}", st));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  ADI — storeagent's CoreADI wrappers
+//  ADI — the agent's CoreADI wrappers
 // ═══════════════════════════════════════════════════════════════════════════
 
 void CryptoEngine::RequireADI() const {
     if (!adiLoaded_)
-        throw std::runtime_error("StoreAgent ADI is unavailable (CoreADI not loaded)");
+        throw std::runtime_error("Anisette is unavailable (CoreADI not loaded)");
 }
 
 std::vector<uint8_t> CryptoEngine::GuestReadBytes(uint64_t addr, uint32_t len) {
@@ -488,7 +488,7 @@ CryptoEngine::AdiSynchronize(uint64_t dsid, std::span<const uint8_t> serverData)
     if (serverData.empty())
         throw std::runtime_error("ADI machine sync data (x-apple-md-data) is empty");
 
-    // Output order: machine ID first, then the sync message that storeagent
+    // Output order: machine ID first, then the sync message that the agent
     // posts as "clientData" (-[ADIMachineSyncOperation run]: r15 → machineId,
     // r12 → clientData).
     uint64_t inAddr = Scratch(serverData.data(), serverData.size());

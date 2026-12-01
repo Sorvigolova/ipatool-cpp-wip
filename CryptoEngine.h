@@ -63,7 +63,7 @@ public:
     void CloseSession(uint64_t cryptRef);
 
     // kbsync blob for an account DSID — FairPlayKeybagSyncData, the
-    // storeagent function behind -[… _kbSyncDataWithDSID:]. Takes the context
+    // AMS-agent function behind -[… _kbSyncDataWithDSID:]. Takes the context
     // from InitializeGlobal(); no keybag in "SC Info" is needed.
     std::vector<uint8_t> KBSyncData(uint32_t globalCtx, uint64_t dsid);
 
@@ -87,10 +87,10 @@ public:
 
     // ── ADI (anisette "machine data", 10.9 Mac App Store flavour) ─────────────
     //
-    // storeagent never calls CoreADI directly: it dlopen()s
+    // the agent never calls CoreADI directly: it dlopen()s
     // CoreADI.framework, dlsym()s its two exports (cvu8io98wun, vdfut768ig)
     // and talks to them through a serialising marshaller. The functions below
-    // call storeagent's own C-ABI wrappers around that marshaller — the same
+    // call the agent's own C-ABI wrappers around that marshaller — the same
     // ones -[ADIProvisioningOperation run] and -[ADIController
     // _generateOTPOnCurrentThreadForDSID:withHandler:] use.
     //
@@ -116,7 +116,7 @@ public:
 
     // X-Apple-MD-M (machine ID) and X-Apple-MD (one-time password).
     struct AdiOTP { std::vector<uint8_t> machineID; std::vector<uint8_t> otp; };
-    // nullopt (with status) when the DSID is not provisioned — storeagent
+    // nullopt (with status) when the DSID is not provisioned — the agent
     // then simply omits the MD headers.
     std::optional<AdiOTP> AdiRequestOTP(uint64_t dsid, int32_t* status = nullptr);
 
@@ -205,7 +205,7 @@ private:
     // virtual root, so guest code never sees it).
     static constexpr const char* kSyncStatePath = "/ipatool/adi-sync-state";
 
-    // dlopen() path storeagent uses for CoreADI (plain string at 0x10021b310)
+    // dlopen() path the agent uses for CoreADI (plain string at 0x10021b310)
     static constexpr const char* kCoreADIPath =
         "/System/Library/PrivateFrameworks/CoreADI.framework/CoreADI";
     // dlopen() path AMS uses for CoreFP (AMS loads CoreFP dynamically too, unlike
@@ -218,7 +218,7 @@ private:
     static constexpr const char* kAdiVirtualRoot    = "/Users/Shared/adi";
     static constexpr const char* kSCInfoVirtualRoot = "/Users/Shared/SC Info";
 
-    // SC Info path expected by storeagent (shimmed via open())
+    // SC Info path expected by the agent (shimmed via open())
     static constexpr const char* kSCInfoPath = "/Users/Shared/SC Info";
 
     // ── helpers ───────────────────────────────────────────────────────────────
