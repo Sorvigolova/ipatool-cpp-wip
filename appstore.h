@@ -11,7 +11,6 @@
 #include "ipatool.h"
 #include "http_client.h"
 #include "plist.h"
-#include "gsa.h"       // AnisetteData, GsaClient
 
 #include <string>
 #include <vector>
@@ -52,7 +51,7 @@ std::string build_query(const std::map<std::string, std::string>& params);
 
 // Forward declaration — SapSigner.h for full type
 class SapSigner;
-class CryptoEngine;
+class StoreAgentMachine;
 
 class AppStore {
 public:
@@ -95,17 +94,8 @@ public:
 
     Account login(const std::string& email,
                   const std::string& password,
+                  const std::string& authCode = "",
                   const std::string& endpoint = "");
-
-    // Grand Slam login: obtain a PET via GSA (SRP-6a), then run the native
-    // authenticate with that PET as the password to get the store X-Token.
-    // Provisions the GSA machine (DSID -2) on demand. For 2FA: pass getCode to
-    // resolve it in one call (push → code → validate, no redundant SRP); with
-    // neither authCode nor getCode it throws AuthCodeRequired (two-call contract).
-    Account login_gsa(const std::string& email,
-                      const std::string& password,
-                      const std::string& authCode = "",
-                      const GsaClient::CodeProvider& getCode = nullptr);
 
     // ── Search ───────────────────────────────────────────────────────────────
 
@@ -145,6 +135,13 @@ public:
                             const std::string& kbsyncB64 = "",
                             const std::string& songDownloadDoneEndpoint = "");
 
+    // When resolve_download regenerated a stale kbsync mid-flight (the download
+    // endpoint rejected the cached blob with HTTP >= 500), this holds the fresh
+    // base64 blob so the caller can cache it. Empty when no regeneration happened
+    // this call. A failed regeneration self-heals on the next run, which retries
+    // the endpoint and regenerates again — so no separate "rejected" flag.
+    const std::string& regenerated_kbsync() const { return m_regeneratedKbsync; }
+
     // When list_purchases had to fall back to the pod-less host because the
     // stored pod's hostname would not resolve, this holds the pod Apple routed
     // us to, so the caller can save it to the account (no relogin needed).
@@ -154,21 +151,20 @@ public:
 public:
     void set_debug(bool v); // also enables SapSigner HTTP dumps
 
-    // ── Store AMD (anisette) — 10.9 CoreADI via the AMS agent ───────
+    // ── Store AMD (anisette) — 10.9 CoreADI under storeagent emulation ───────
     // Native authentication (bag.xml?guid=&ix=6 → /auth/v1/native) and the
     // commerce download/purchase requests carry X-Apple-AMD / X-Apple-AMD-M
     // once the anonymous DSID (-1) is provisioned. The server drives it:
     //   RP → erase the provisioning, resend without MD
     //   SP → ADI start with x-apple-amd-data, POST {clientData, guid} to
     //        amd-finish-provisioning (otp/1.5), ADI end, resend with MD
-    //   SM → ADI sync, POST {clientData, machineId, dsId} to md-/amd-sync-machine,
-    //        store syncState (sent as <family>-S afterwards); may itself answer RP
+    //   SM → logged only (machine sync is not implemented)
     // State (adi.pb, SC Info, host UUID) persists in <config>/adi-state.
     // --debug prints the exchange as "[ADI] …" lines.
 
     // ── kbsync ────────────────────────────────────────────────────────────────
-    // Generates the kbsync blob for an account DSID by running the agent's
-    // FairPlayInitContext + FairPlayKeybagSyncData under the
+    // Generates the kbsync blob for an account DSID by running storeagent's
+    // FairPlayGlobalContextInit + FairPlayKBSyncDataWithDSID under the
     // emulator. Local only — no request is sent to Apple. Throws on failure.
     std::vector<uint8_t> generate_kbsync(uint64_t dsid);
 
@@ -217,6 +213,7 @@ public:
 private:
     HttpClient m_http;
     bool       m_debug = false;
+    std::string m_regeneratedKbsync;     // fresh kbsync produced by a mid-resolve retry (for caching)
     std::string m_regeneratedPod;        // pod rediscovered via the pod-less list_purchases fallback
 
     // ── Store AMD state ───────────────────────────────────────────────────────
@@ -224,48 +221,12 @@ private:
     std::string m_bagMdFinish;           // bag md-finish-provisioning (if present)
     std::string m_bagAmdFinish;          // bag amd-finish-provisioning (if present)
     std::string m_mdFamily = "X-Apple-AMD"; // header family (AMD by default; MD if the server asks with x-apple-md-action)
-    std::shared_ptr<CryptoEngine> m_engine; // CoreADI + FairPlay, lives for the run
-    uint32_t    m_adiCtx = 0;            // FairPlay global context on m_engine (0 = not initialised yet)
+    std::shared_ptr<StoreAgentMachine> m_adi; // CoreADI + FairPlay, lives for the run
+    uint32_t    m_adiCtx = 0;            // FairPlay global context on m_adi (0 = not initialised yet)
 
     void init_store_adi(const std::string& cookieFile);
-    CryptoEngine& engine();    // lazy create + import state (cheap: NO FairPlay init)
-    // GSA anisette: AdiRequestOTP(gsa machine DSID -2); provisions on demand via
-    // gsa_provision_machine() when the DSID isn't provisioned yet. Fills an
-    // AnisetteData (X-Apple-I-MD family) from the local emulated CoreADI.
-    AnisetteData gsa_anisette();
-    // GSA MidService machine provisioning for `dsid`:
-    //   POST gsa.apple.com/grandslam/MidService/startMachineProvisioning → spim
-    //   AdiStartProvisioning(dsid, spim) → clientData(cpim)
-    //   POST finishMachineProvisioning {cpim} → ptm + X-Apple-I-MD-RINFO
-    //   AdiEndProvisioning(session, settingInfo, transportKey); adi_save()
-    void gsa_provision_machine(uint64_t dsid);
-
-    // ── GSA / anisette (DSID -2) identity + transport ────────────────────────
-    // Dedicated transport for gsa.apple.com / MidService: it carries the embedded
-    // Apple CA blob (those hosts may chain to a root Windows lacks), while m_http
-    // keeps the system store so store-API hosts on public CAs and CDN downloads
-    // still verify.
-    HttpClient  m_gsaHttp;
-    bool        m_gsaHttpReady = false;
-    HttpClient& gsa_http();                  // lazy: install Apple CA + debug, once
-
-    // Software identity (majd/akd parity). Everything the GSA/Mid flow sends —
-    // X-Mme-Device-Id and X-Apple-I-MD-LU — derives from one persisted 16-byte
-    // seed, so provisioning and every later login present a single coherent
-    // machine. RINFO is captured at provisioning and persisted in adi.pb (CoreADI).
-    std::vector<uint8_t> m_gsaIdentifier;
-    uint64_t    m_gsaRinfo = 0;              // session fallback only; adi.pb is authoritative
-    void        gsa_load_identity();         // derive seed deterministically from host MAC
-
-    // GSA "bag" (urls), fetched once via the bootstrap lookup and used by the
-    // provisioning (midStart/Finish) paths. gsa_bag() returns the full URL for a
-    // key and throws IpaError when the bag lacks it (no fallback).
-    std::map<std::string, std::string> m_gsaBag;
-    bool        m_gsaBagFetched = false;
-    const std::map<std::string, std::string>& gsa_bag_all();  // fetch-once, return whole bag
-    std::string gsa_bag(const std::string& key);
-
-    // Lazy FairPlayInitContext on m_engine — the slow part (~15-20 s under
+    StoreAgentMachine& adi_machine();    // lazy create + import state (cheap: NO FairPlay init)
+    // Lazy FairPlayGlobalContextInit on m_adi — the slow part (~15-20 s under
     // Unicorn). Only kbsync and the keybag import need the context; OTP
     // generation (X-Apple-MD headers) and erase do not, so they never pay for it.
     // IPATOOL_ADI_EAGER_FP=1 restores the old behaviour (init right at creation).
@@ -385,9 +346,10 @@ private:
     // ── Login implementation ─────────────────────────────────────────────────
     Account do_login(const std::string& email,
                      const std::string& password,
+                     const std::string& authCode,
                      const std::string& guid,
                      const std::string& baseEndpoint,
-                     SapSigner& signer);    // every authenticate POST is SAP-signed
+                     SapSigner& signer);   // every authenticate POST is SAP-signed
 
     // ── Purchase implementation ───────────────────────────────────────────────
     PlistDict do_purchase(const Account& acc, const App& app,
@@ -443,5 +405,6 @@ private:
     static int64_t file_size(const std::string& path);
 
     // ── String helpers ────────────────────────────────────────────────────────
+    static std::string strip_spaces(const std::string& s);
     static std::string str_lower(const char* s);
 };

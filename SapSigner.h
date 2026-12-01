@@ -1,5 +1,5 @@
 #pragma once
-#include "CryptoEngine.h"
+#include "SapMachine.h"
 
 #include <cstdint>
 #include <memory>
@@ -29,7 +29,8 @@ struct ISapHttpClient {
 //      cfg.version        = 200;
 //      cfg.hardwareID     = SapSigner::LocalHardwareID();
 //
-//      auto signer = SapSigner::Create(cfg, appStore.engine());
+//      auto signer = SapSigner::Create(cfg, coreFP, commerceCore,
+//                                      commerceKit, coreFPIcxs);
 //
 //      // For each authenticate POST:
 //      std::string sig = signer->SignBase64(plistBody);
@@ -46,15 +47,14 @@ public:
         std::vector<uint8_t> hardwareID;    // 6 bytes from MAC address
     };
 
-    // Create and perform the full SAP handshake on a shared CryptoEngine (the
-    // one AppStore already runs for FairPlay/ADI — no second emulator instance).
-    // The engine must outlive the returned signer; the signer only tears down its
-    // own SAP context, never the engine. Its _get_mac_address shim must be seeded
-    // with the same MAC as config.hardwareID (AppStore::engine() does this).
+    // Create and perform the full SAP handshake.
     // httpClient == nullptr → uses SapCurlHttpClient (libcurl, all platforms).
     static std::unique_ptr<SapSigner> Create(
         const Config&        config,
-        CryptoEngine&        engine,
+        std::vector<uint8_t> coreFP,
+        std::vector<uint8_t> commerceCore,
+        std::vector<uint8_t> commerceKit,
+        std::vector<uint8_t> coreFPIcxs,
         ISapHttpClient*      httpClient = nullptr
     );
 
@@ -87,7 +87,7 @@ private:
 
     SapSigner() = default;
 
-    CryptoEngine*               machine_ = nullptr;  // non-owning: AppStore owns the engine
+    std::unique_ptr<SapMachine> machine_;
     uint64_t                    sapCtx_  = 0;
     std::vector<uint8_t>        hardware_;
     std::mutex                  mu_;
