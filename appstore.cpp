@@ -1,7 +1,7 @@
 #include "appstore.h"
 #include "SapSigner.h"   // SAP signing (v2.4.0+)
 #include "device_mac.h"  // device MAC / GUID
-#include "StoreAgentMachine.h"
+#include "CryptoEngine.h"
 #include <thread>
 #include <chrono>
 #include <fstream>
@@ -176,8 +176,8 @@ static zipFile ipt_zipOpen(const std::string& path, int append) {
 }
 #endif
 
-#include "sap_resources.h"
-#include "sap_embedded_assets.h"
+#include "binary_resources.h"
+#include "binary_embedded_assets.h"
 
 // Lowercase hex MD5 of a whole file (streamed), used to verify a finished
 // download against the <key>md5</key> the store returns. "" on open/hash error.
@@ -386,32 +386,28 @@ static bool verify_and_repair_chunks(const HttpClient& http,
     return true;
 }
 
-// Load a SAP dylib asset.
+// Load an Apple binary asset (CoreFP / CoreFP.icxs / CoreADI / AppleMediaServices).
 // Priority: 1) Linux/macOS objcopy embedded  2) Windows RCDATA  3) file fallback
-static std::vector<uint8_t> load_sap_asset(const char* name) {
-#ifdef SAP_ASSETS_EMBEDDED
+static std::vector<uint8_t> load_binary_asset(const char* name) {
+#ifdef BINARY_ASSETS_EMBEDDED
     // Linux/macOS: symbols injected by objcopy --input binary
     struct { const char* name; const uint8_t* start; const uint8_t* end; } kEmbed[] = {
         { "CoreFP",       _binary_CoreFP_start,       _binary_CoreFP_end       },
-        { "CommerceCore", _binary_CommerceCore_start, _binary_CommerceCore_end },
-        { "CommerceKit",  _binary_CommerceKit_start,  _binary_CommerceKit_end  },
         { "CoreFP.icxs",  _binary_CoreFP_icxs_start,  _binary_CoreFP_icxs_end  },
-        { "storeagent",   _binary_storeagent_start,   _binary_storeagent_end   },
         { "CoreADI",      _binary_CoreADI_start,      _binary_CoreADI_end      },
+        { "AppleMediaServices", _binary_AppleMediaServices_start, _binary_AppleMediaServices_end },
     };
     for (auto& e : kEmbed) {
         if (std::strcmp(e.name, name) == 0 && e.start && e.end > e.start)
             return std::vector<uint8_t>(e.start, e.end);
     }
 #elif defined(_WIN32)
-    // Windows: RCDATA resources compiled in via sap_resources.rc
+    // Windows: RCDATA resources compiled in via binary_resources.rc
     static const struct { const char* name; int id; } kMap[] = {
-        { "CoreFP",       IDR_SAP_COREFP       },
-        { "CommerceCore", IDR_SAP_COMMERCECORE  },
-        { "CommerceKit",  IDR_SAP_COMMERCEKIT   },
-        { "CoreFP.icxs",  IDR_SAP_COREFP_ICXS  },
-        { "storeagent",   IDR_SAP_STOREAGENT    },
-        { "CoreADI",      IDR_SAP_COREADI       },
+        { "CoreFP",       IDR_BINARY_COREFP       },
+        { "CoreFP.icxs",  IDR_BINARY_COREFP_ICXS  },
+        { "CoreADI",      IDR_BINARY_COREADI       },
+        { "AppleMediaServices", IDR_BINARY_APPLEMEDIASERVICES },
     };
     for (auto& e : kMap) {
         if (std::strcmp(e.name, name) == 0) {
@@ -433,9 +429,9 @@ static std::vector<uint8_t> load_sap_asset(const char* name) {
 #endif
 
     // Fallback: load from file (development / unsupported platform)
-    std::string path = std::string("sap_assets/") + name;
+    std::string path = std::string("binary_assets/") + name;
     std::ifstream f(path, std::ios::binary);
-    if (!f) throw IpaError(std::string("SAP asset not found: ") + path +
+    if (!f) throw IpaError(std::string("binary asset not found: ") + path +
                            " (not embedded in binary and file missing)");
     return std::vector<uint8_t>(std::istreambuf_iterator<char>(f),
                                 std::istreambuf_iterator<char>());
@@ -732,13 +728,8 @@ Account AppStore::login(const std::string& email,
         sapCfg.version        = bag.sapVersion;
         sapCfg.hardwareID     = bag.hardwareID;
 
-        signer = SapSigner::Create(
-            sapCfg,
-            load_sap_asset("CoreFP"),
-            load_sap_asset("CommerceCore"),
-            load_sap_asset("CommerceKit"),
-            load_sap_asset("CoreFP.icxs")
-        );
+        // Share the one CryptoEngine (FairPlay/ADI) — SAP runs on it too.
+        signer = SapSigner::Create(sapCfg, engine());
     } catch (const std::exception& e) {
         throw IpaError(std::string("failed to initialize SAP signer: ") + e.what());
     }
@@ -1150,16 +1141,15 @@ AppStore::DownloadOutput AppStore::download(const Account& acc,
                 if (ec) throw IpaError("failed to save pkg: " + ec.message());
             }
         } else {
-            // Encrypted — StoreAgent decrypt
+            // Encrypted — FairPlay decrypt
             if (m_debug)
                 fprintf(stderr, "[DEBUG] macOS pkg encrypted, dpInfo=%zu bytes\n", dpInfo.size());
             auto hardwareID = SapSigner::LocalHardwareID();
-            auto machine = StoreAgentMachine::Create(
-                load_sap_asset("CoreFP"),
-                load_sap_asset("CommerceCore"),
-                load_sap_asset("CommerceKit"),
-                load_sap_asset("CoreFP.icxs"),
-                load_sap_asset("storeagent")
+            auto machine = CryptoEngine::CreateFromAMS(
+                load_binary_asset("AppleMediaServices"),
+                load_binary_asset("CoreFP"),
+                load_binary_asset("CoreFP.icxs"),
+                load_binary_asset("CoreADI")
             );
             uint32_t gctx    = machine->InitializeGlobal(hardwareID);
             uint64_t session = machine->InitializeSession(gctx, dpInfo);
@@ -1170,7 +1160,7 @@ AppStore::DownloadOutput AppStore::download(const Account& acc,
                 std::ofstream dst_f(ipt::fs_path(decTmp), std::ios::binary | std::ios::trunc);
                 if (!src_f) throw IpaError("cannot open encrypted pkg");
                 if (!dst_f) throw IpaError("cannot open decrypted pkg output");
-                std::vector<uint8_t> buf(StoreAgentMachine::kChunkSize);
+                std::vector<uint8_t> buf(CryptoEngine::kChunkSize);
                 while (true) {
                     src_f.read(reinterpret_cast<char*>(buf.data()), buf.size());
                     std::streamsize n = src_f.gcount();
@@ -1801,12 +1791,11 @@ std::vector<uint8_t> AppStore::generate_kbsync(uint64_t dsid) {
         fprintf(stderr, "[DEBUG] kbsync: generating via FairPlay emulation, "
                         "this can take up to a minute...\n");
 
-    auto machine = StoreAgentMachine::Create(
-        load_sap_asset("CoreFP"),
-        load_sap_asset("CommerceCore"),
-        load_sap_asset("CommerceKit"),
-        load_sap_asset("CoreFP.icxs"),
-        load_sap_asset("storeagent"));
+    auto machine = CryptoEngine::CreateFromAMS(
+        load_binary_asset("AppleMediaServices"),
+        load_binary_asset("CoreFP"),
+        load_binary_asset("CoreFP.icxs"),
+        load_binary_asset("CoreADI"));
 
     uint32_t ctx = machine->InitializeGlobal(hardwareID);
     if (m_debug)
@@ -1923,18 +1912,17 @@ void AppStore::init_store_adi(const std::string& cookieFile) {
     });
 }
 
-StoreAgentMachine& AppStore::adi_machine() {
-    if (m_adi) return *m_adi;
+CryptoEngine& AppStore::engine() {
+    if (m_engine) return *m_engine;
 
     auto t0 = std::chrono::steady_clock::now();
-    prov_log("starting storeagent + CoreADI emulator (FairPlay init is deferred until needed)...");
-    m_adi = StoreAgentMachine::Create(
-        load_sap_asset("CoreFP"),
-        load_sap_asset("CommerceCore"),
-        load_sap_asset("CommerceKit"),
-        load_sap_asset("CoreFP.icxs"),
-        load_sap_asset("storeagent"),
-        load_sap_asset("CoreADI"));
+    prov_log("starting AppleMediaServices + CoreADI emulator (FairPlay init is deferred until needed)...");
+    m_engine = CryptoEngine::CreateFromAMS(
+        load_binary_asset("AppleMediaServices"),
+        load_binary_asset("CoreFP"),
+        load_binary_asset("CoreFP.icxs"),
+        load_binary_asset("CoreADI"),
+        SapSigner::LocalHardwareID());  // seeds _get_mac_address so SAP shares this engine
 
     // Saved state first: FairPlay's global init reads the SC Info keybag.
     if (!m_adiStatePath.empty()) {
@@ -1943,7 +1931,7 @@ StoreAgentMachine& AppStore::adi_machine() {
             std::vector<uint8_t> st((std::istreambuf_iterator<char>(in)),
                                      std::istreambuf_iterator<char>());
             try {
-                m_adi->ImportAdiState(st);
+                m_engine->ImportAdiState(st);
                 prov_log("loaded ADI state (" + std::to_string(st.size()) + " bytes)");
             } catch (const std::exception& e) {
                 prov_log(std::string("ignoring unreadable ADI state: ") + e.what());
@@ -1960,14 +1948,14 @@ StoreAgentMachine& AppStore::adi_machine() {
     // Escape hatch / A-B test: the old behaviour (FairPlay init at creation).
     if (const char* e = std::getenv("IPATOOL_ADI_EAGER_FP"); e && *e && *e != '0')
         adi_fp_ctx();
-    return *m_adi;
+    return *m_engine;
 }
 
 uint32_t AppStore::adi_fp_ctx() {
-    auto& m = adi_machine();
+    auto& m = engine();
     if (m_adiCtx) return m_adiCtx;
 
-    // The ADI state (SC Info keybag) was imported in adi_machine(), i.e. before
+    // The ADI state (SC Info keybag) was imported in engine(), i.e. before
     // this point — FairPlay's global init reads that keybag.
     auto t0 = std::chrono::steady_clock::now();
     prov_log("FairPlay global init (needed for kbsync / keybag import; can take ~20 s)...");
@@ -1980,8 +1968,8 @@ uint32_t AppStore::adi_fp_ctx() {
 }
 
 void AppStore::adi_save() {
-    if (!m_adi || m_adiStatePath.empty()) return;
-    auto st = m_adi->ExportAdiState();
+    if (!m_engine || m_adiStatePath.empty()) return;
+    auto st = m_engine->ExportAdiState();
     std::ofstream out(ipt::fs_path(m_adiStatePath), std::ios::binary | std::ios::trunc);
     if (!out) { prov_log("WARNING: cannot write ADI state to " + m_adiStatePath); return; }
     out.write(reinterpret_cast<const char*>(st.data()), static_cast<std::streamsize>(st.size()));
@@ -2006,13 +1994,13 @@ void AppStore::prov_add_md(std::map<std::string, std::string>& hdrs, uint64_t ds
                            const char* label) {
     // Lazy start: with no saved state and no provisioning done in this run
     // nothing can be provisioned, so don't pay for the FairPlay init yet.
-    if (!m_adi && !m_adiStateExisted) {
+    if (!m_engine && !m_adiStateExisted) {
         prov_log(std::string(label) + ": DSID " + dsid_str(dsid) +
                  " not provisioned (no ADI state yet) -> no MD headers");
         return;
     }
     try {
-        auto& m = adi_machine();
+        auto& m = engine();
         int32_t st = 0;
         auto otp = m.AdiRequestOTP(dsid, &st);
         if (!otp) {
@@ -2022,7 +2010,7 @@ void AppStore::prov_add_md(std::map<std::string, std::string>& hdrs, uint64_t ds
         }
         hdrs[m_mdFamily]        = SapBase64::Encode(otp->otp);
         hdrs[m_mdFamily + "-M"] = SapBase64::Encode(otp->machineID);
-        // storeagent appends the last machine-sync result to every MD set.
+        // the agent appends the last machine-sync result to every MD set.
         const auto sync = m.GetSyncState();
         if (!sync.empty()) hdrs[m_mdFamily + "-S"] = SapBase64::Encode(sync);
         prov_log(std::string(label) + ": DSID " + dsid_str(dsid) + " provisioned -> sending " +
@@ -2059,7 +2047,7 @@ bool AppStore::prov_handle(const char* label, const HttpResponse& res, uint64_t 
              (data.empty() ? "" : ", data " + std::to_string(data.size()) + " chars"));
 
     try {
-        auto& m = adi_machine();
+        auto& m = engine();
 
         if (action == "RP") {   // Restart Provisioning
             int32_t st = m.AdiErase(dsid);
@@ -2077,7 +2065,7 @@ bool AppStore::prov_handle(const char* label, const HttpResponse& res, uint64_t 
             prov_log("SM: ADI sync OK - clientData " + std::to_string(sync.clientData.size()) +
                      " B, machineId " + std::to_string(sync.machineId.size()) + " B");
 
-            // Body exactly as storeagent builds it: {clientData, machineId, dsId}.
+            // Body exactly as the agent builds it: {clientData, machineId, dsId}.
             PlistDict p;
             p["clientData"] = PlistValue::makeString(SapBase64::Encode(sync.clientData));
             p["machineId"]  = PlistValue::makeString(SapBase64::Encode(sync.machineId));
@@ -2154,7 +2142,7 @@ bool AppStore::prov_handle(const char* label, const HttpResponse& res, uint64_t 
                  " bytes, session " + std::to_string(start.session));
 
         // Anonymous finish (DSID -1): {clientData, guid}. Only an account
-        // DSID gets the 10.9 storeagent extras (kbsync, dsId).
+        // DSID gets the 10.9 agent extras (kbsync, dsId).
         PlistDict p;
         p["clientData"] = PlistValue::makeString(SapBase64::Encode(start.clientData));
         p["guid"]       = PlistValue::makeString(guid);
