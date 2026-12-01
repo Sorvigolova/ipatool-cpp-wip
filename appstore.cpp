@@ -924,6 +924,17 @@ PlistDict AppStore::purchase(const Account& acc, const App& app) {
 // AppStore — Download
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Defined below in the file's anonymous namespace (also used by
+// get_version_metadata). Forward-declared — in that same anonymous namespace so
+// the names resolve to the internal-linkage definitions — so the download path
+// can read the IPA's real version for the output filename.
+namespace {
+bool fetch_ipa_info_plist(const HttpClient& http, const std::string& url,
+                          std::string& outPlist, std::string* outModified);
+std::string short_version_from_info_plist(const std::string& plistBytes);
+std::string version_from_pfpkg(const std::string& fileBytes);   // macOS .pkg version
+} // namespace
+
 AppStore::DownloadOutput AppStore::download(const Account& acc,
                         const App& app,
                         const std::string& outputPath,
@@ -1111,6 +1122,28 @@ AppStore::DownloadOutput AppStore::download(const Account& acc,
             if (!s.dpInfo.empty()) { dpInfo = s.dpInfo; break; }
         }
 
+        // Name the file by the preflight's <product> version, not the store
+        // metadata's bundleShortVersionString (Apple sometimes reports the current
+        // version for an old build). The preflight is a small unencrypted XAR.
+        {
+            std::string pfURL = dict_str(metadata, "preflightPackageURL");
+            if (pfURL.empty()) pfURL = dict_str(item, "preflightPackageURL");
+            if (!pfURL.empty()) {
+                try {
+                    HttpResponse pf = m_http.get_range(pfURL, "0-", 64u * 1024 * 1024);
+                    if (!pf.body.empty()) {
+                        std::string pfVer = version_from_pfpkg(pf.body);
+                        if (!pfVer.empty()) {
+                            if (m_debug && pfVer != version)
+                                fprintf(stderr, "[DEBUG] filename version: metadata %s -> preflight %s\n",
+                                        version.c_str(), pfVer.c_str());
+                            version = pfVer;
+                        }
+                    }
+                } catch (const std::exception&) { /* best-effort — keep metadata version */ }
+            }
+        }
+
         // Resolve output path exactly like the iOS path: -o as a file is used
         // verbatim, a directory gets "{name} {version}.pkg", empty defaults to the
         // current directory. (Unicode-safe; no blind ".pkg" appending.)
@@ -1180,6 +1213,23 @@ AppStore::DownloadOutput AppStore::download(const Account& acc,
     }
 
     // ── iOS IPA path ────────────────────────────────────────────────────────
+    // Name the file by the IPA's own Info.plist version, not the store metadata's
+    // bundleShortVersionString — the latter sometimes reports the CURRENT version
+    // for an old externalVersionID (Apple glitch). Range-read the Info.plist (no
+    // full download); on any failure keep the metadata version.
+    try {
+        std::string infoPlist;
+        if (fetch_ipa_info_plist(m_http, downloadURL, infoPlist, nullptr)) {
+            std::string plistVer = short_version_from_info_plist(infoPlist);
+            if (!plistVer.empty()) {
+                if (m_debug && plistVer != version)
+                    fprintf(stderr, "[DEBUG] filename version: metadata %s -> Info.plist %s\n",
+                            version.c_str(), plistVer.c_str());
+                version = plistVer;
+            }
+        }
+    } catch (const std::exception&) { /* best-effort — keep metadata version */ }
+
     std::string dest    = resolve_destination(app, version, outputPath, displayName);
     std::string tmpDest = dest + ".tmp";
 
@@ -1487,6 +1537,22 @@ std::string min_os_from_info_plist(const std::string& plistBytes) {
     } catch (const std::exception&) { return ""; }
 }
 
+// Read the marketing version out of an Info.plist blob (binary or XML). Prefers
+// CFBundleShortVersionString, falls back to CFBundleVersion (old apps sometimes
+// ship only the latter). "" if neither is present or the plist can't be parsed.
+// This is the trustworthy version source: the store metadata's
+// bundleShortVersionString sometimes reports the CURRENT marketing version for an
+// OLD externalVersionID (an Apple backend glitch, not consistent across versions),
+// whereas the IPA's own Info.plist always carries the real version of that build.
+std::string short_version_from_info_plist(const std::string& plistBytes) {
+    try {
+        PlistDict info = decode_plist(plistBytes);
+        std::string v = dict_str(info, "CFBundleShortVersionString");
+        if (v.empty()) v = dict_str(info, "CFBundleVersion");
+        return v;
+    } catch (const std::exception&) { return ""; }
+}
+
 // Read CFBundleSupportedPlatforms out of an Info.plist blob (e.g. ["iPhoneOS"]).
 // Empty if the key is absent or the plist can't be parsed.
 std::vector<std::string> platforms_from_info_plist(const std::string& plistBytes) {
@@ -1558,6 +1624,29 @@ std::string min_os_from_pfpkg(const std::string& fileBytes) {
         if (out.find("os-version") == std::string::npos) continue;
         std::smatch m;
         if (std::regex_search(out, m, re)) return m[1].str();
+    }
+    return "";
+}
+
+// macOS equivalent of short_version_from_info_plist: scan the preflight package
+// for the Distribution XML and return <product version="…"/> (e.g. "2.8.1") — the
+// real marketing version of this build. "" if none. The store metadata's
+// bundleShortVersionString can report the CURRENT version for an old build, so
+// this is the trustworthy source. NB: <choice versStr="…"> is a template
+// placeholder ("VERSION") and <pkg-ref version="…"> is an internal build string —
+// neither is the marketing version, so we read it only off <product>.
+std::string version_from_pfpkg(const std::string& fileBytes) {
+    const uint8_t* d = reinterpret_cast<const uint8_t*>(fileBytes.data());
+    size_t n = fileBytes.size();
+    static const std::regex prodRe(R"RX(<product\b[^>]*\bversion="([^"]*)")RX");
+    for (size_t i = 0; i + 2 < n; ++i) {
+        if (!looks_zlib(d + i, n - i) && !looks_gzip(d + i, n - i)) continue;
+        std::string xml;
+        if (!inflate_grow(d + i, n - i, xml)) continue;
+        if (xml.find("<product") == std::string::npos) continue;
+        std::smatch m;
+        if (std::regex_search(xml, m, prodRe) && !m[1].str().empty())
+            return m[1].str();
     }
     return "";
 }
@@ -1718,6 +1807,17 @@ AppStore::GetVersionMetadataOutput AppStore::get_version_metadata(const Account&
                 out.minimumOSVersion   = min_os_from_info_plist(infoPlist);
                 out.supportedPlatforms = platforms_from_info_plist(infoPlist);
 
+                // Prefer the IPA's real version over the store metadata's
+                // bundleShortVersionString, which sometimes reports the CURRENT
+                // marketing version for an old externalVersionID (Apple glitch).
+                std::string plistVer = short_version_from_info_plist(infoPlist);
+                if (!plistVer.empty()) {
+                    if (m_debug && !out.displayVersion.empty() && out.displayVersion != plistVer)
+                        fprintf(stderr, "[DEBUG] displayVersion: metadata %s -> Info.plist %s\n",
+                                out.displayVersion.c_str(), plistVer.c_str());
+                    out.displayVersion = plistVer;
+                }
+
                 if (!infoModified.empty()) {
                     if (m_debug && !out.releaseDate.empty() && out.releaseDate != infoModified)
                         fprintf(stderr, "[DEBUG] releaseDate: catalog %s -> IPA %s\n",
@@ -1744,6 +1844,17 @@ AppStore::GetVersionMetadataOutput AppStore::get_version_metadata(const Account&
                 HttpResponse pf = m_http.get_range(pfURL, "0-", 64u * 1024 * 1024);
                 if (!pf.body.empty()) {
                     out.minimumOSVersion = min_os_from_pfpkg(pf.body);
+
+                    // Prefer the preflight's <product> version over the store
+                    // metadata's bundleShortVersionString (Apple sometimes reports
+                    // the current version for an old build).
+                    std::string pfVer = version_from_pfpkg(pf.body);
+                    if (!pfVer.empty()) {
+                        if (m_debug && !out.displayVersion.empty() && out.displayVersion != pfVer)
+                            fprintf(stderr, "[DEBUG] displayVersion: metadata %s -> preflight %s\n",
+                                    out.displayVersion.c_str(), pfVer.c_str());
+                        out.displayVersion = pfVer;
+                    }
 
                     // XAR creation-time first, then the legacy version-string time.
                     std::string pfDate = xar_creation_time(xar_toc_xml(pf.body));
