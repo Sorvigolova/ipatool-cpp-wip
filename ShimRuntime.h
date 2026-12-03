@@ -48,6 +48,10 @@ public:
     // Creates a new "unsupported" stub if the name is unknown.
     uint64_t Resolve(std::string_view name);
 
+    // Reverse of a stub address → its import name, or nullptr if `addr` is not a
+    // known shim stub. Used by the call tracer to label shim targets by name.
+    const std::string* NameForStub(uint64_t addr) const;
+
     // True if the last invocation set a fault.
     bool HasFault() const { return !fault_.empty(); }
     std::string TakeFault() { auto f = fault_; fault_.clear(); return f; }

@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include "compat_format.h"
 #include <random>
@@ -30,6 +32,131 @@ static inline void UCK(uc_err e, const char* w) {
         throw std::runtime_error(ipt::format("{}: {}", w, uc_strerror(e)));
 }
 static inline uint64_t AlignUp(uint64_t v, uint64_t a) { return (v+a-1)&~(a-1); }
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  Call tracer (env IPATOOL_CALL_TRACE)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Label an address. Function boundaries are unknowable in this control-flow-
+// flattened, dispatcher-driven code, so we never do nearest-below "+offset into a
+// function" — that mislabels an unnamed function as the previous named one. Rules:
+//   • EXACT hit on a known symbol          → its name (FairPlayCryptBegin, …)
+//   • shim stub                            → the import name (_pthread_once, …)
+//   • heap / stack / scratch               → heap+0x…  (dynamically mapped memory)
+//   • inside an image __TEXT, no symbol:
+//       - call target → sub_<off> <binary>     (unknown code function)
+//       - call site   → <binary>+0x<off>
+//   • inside an image non-__TEXT segment   → <binary>:<segment>+0x<off>  (not code!)
+//   • mapped but unknown                   → raw 0x…
+// Offsets are image-relative (what IDA shows for these vmaddr-0 dylibs).
+std::string CryptoEngine::TraceLabel(uint64_t a, bool isTarget) const {
+    if (auto it = symNames_.find(a); it != symNames_.end())
+        return it->second;                       // landed exactly on a known function
+
+    // Shim host-import stubs.
+    if (a >= SapShims::kShimBase && a < SapShims::kShimBase + SapShims::kShimSize) {
+        if (shims_)
+            if (const std::string* n = shims_->NameForStub(a)) return *n;
+        return ipt::format("shim+{:#x}", a - SapShims::kShimBase);
+    }
+
+    // Dynamically mapped memory (mmap/malloc land in the heap; scratch; guest stack).
+    struct FR { uint64_t base, end; const char* name; };
+    static const FR kFixed[] = {
+        { kScratchBase, kScratchBase + kScratchSize, "scratch" },
+        { kHeapBase,    kHeapBase    + kHeapSize,    "heap"    },
+        { kStackBase,   kStackBase   + kStackSize,   "stack"   },
+    };
+    for (const auto& f : kFixed)
+        if (a >= f.base && a < f.end)
+            return ipt::format("{}+{:#x}", f.name, a - f.base);
+
+    // Images: label by the actual segment the address lands in.
+    for (const auto& img : traceImgs_) {
+        for (const auto& s : img.segs) {
+            if (a < s.start || a >= s.end) continue;
+            uint64_t off = a - img.base;
+            if (!s.isText)                         // data/linkedit — flag it, not code
+                return ipt::format("{}:{}+{:#x}", img.name, s.seg, off);
+            if (isTarget) {                        // unknown function → IDA-style sub_<HEX>
+                char buf[64];
+                std::snprintf(buf, sizeof buf, "sub_%llX %s",
+                              static_cast<unsigned long long>(off), img.name);
+                return std::string(buf);
+            }
+            return ipt::format("{}+{:#x}", img.name, off);         // call site
+        }
+    }
+    return ipt::format("{:#018x}", a);             // mapped but outside any known region
+}
+
+void CryptoEngine::TraceCallback(uc_engine*, uint64_t addr, uint32_t, void* user) {
+    static_cast<CryptoEngine*>(user)->OnTrace(addr);
+}
+
+// Fires on every instruction in the hooked span. A transfer's target is taken for
+// free as the NEXT instruction executed, so here we only (a) close out a pending
+// call/jmp with the current address as its target, and (b) detect whether the
+// current instruction is itself a call or an UNCONDITIONAL jump (opcode only — no
+// operand decode). Conditional jumps are deliberately ignored: when not taken the
+// "next instruction" is the fall-through, which would print a bogus target.
+void CryptoEngine::OnTrace(uint64_t addr) {
+    if (pending_ == Pending::Call) {
+        pending_ = Pending::None;
+        // Flag a target in writable memory (heap/stack/scratch): executing from
+        // there means the callee was generated/decrypted at run time, not part of
+        // any static image — the tell-tale of crafted code.
+        const bool crafted =
+            (addr >= kScratchBase && addr < kScratchBase + kScratchSize) ||
+            (addr >= kHeapBase    && addr < kHeapBase    + kHeapSize)    ||
+            (addr >= kStackBase   && addr < kStackBase   + kStackSize);
+        std::fprintf(stderr, "[call] %-30s -> %s%s\n",
+                     TraceLabel(pendingSite_, /*isTarget=*/false).c_str(),
+                     TraceLabel(addr,         /*isTarget=*/true).c_str(),
+                     crafted ? "  [crafted?]" : "");
+    } else if (pending_ == Pending::Jmp) {
+        pending_ = Pending::None;
+        // A jmp target is a block head, not a function entry → label it like a site
+        // (binary+offset), not sub_<addr>.
+        std::fprintf(stderr, "[jmp]  %-30s -> %s\n",
+                     TraceLabel(pendingSite_, /*isTarget=*/false).c_str(),
+                     TraceLabel(addr,         /*isTarget=*/false).c_str());
+    }
+
+    uint8_t b[16] = {};
+    if (uc_mem_read(uc_, addr, b, sizeof(b)) != UC_ERR_OK) return;
+
+    size_t i = 0;
+    // Skip legacy prefixes.
+    while (i < 15) {
+        uint8_t p = b[i];
+        if (p == 0x66 || p == 0x67 || p == 0xF0 || p == 0xF2 || p == 0xF3 ||
+            p == 0x2E || p == 0x36 || p == 0x3E || p == 0x26 || p == 0x64 || p == 0x65) {
+            ++i; continue;
+        }
+        break;
+    }
+    // Skip a REX prefix.
+    if (i < 15 && (b[i] & 0xF0) == 0x40) ++i;
+    if (i >= 15) return;
+
+    // Classify the current instruction (opcode only). 0xFF is shared: ModRM.reg
+    // picks /2,/3 = CALL and /4,/5 = JMP.
+    bool isCall = false, isJmp = false;
+    if (b[i] == 0xE8) {
+        isCall = true;                               // CALL rel32
+    } else if (b[i] == 0xE9 || b[i] == 0xEB) {
+        isJmp = true;                                // JMP rel32 / rel8 (unconditional)
+    } else if (b[i] == 0xFF && i + 1 < 16) {
+        uint8_t reg = (b[i + 1] >> 3) & 0x7;
+        if (reg == 2 || reg == 3)      isCall = true; // /2 CALL r/m64, /3 CALL far
+        else if (reg == 4 || reg == 5) isJmp  = true; // /4 JMP r/m64, /5 JMP far
+    }
+    // Conditional jumps (0x70-0x7F, 0x0F 0x8x), JrCXZ, LOOP: intentionally skipped.
+
+    if (isCall && traceCalls_)     { pending_ = Pending::Call; pendingSite_ = addr; }
+    else if (isJmp && traceJmps_)  { pending_ = Pending::Jmp;  pendingSite_ = addr; }
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  CreateFromAMS  (Catalina 10.15 asset set)
@@ -114,6 +241,25 @@ std::unique_ptr<CryptoEngine> CryptoEngine::CreateFromAMS(
     imgCoreFP->Load(m->uc_);
     imgCoreADI->Load(m->uc_);
 
+    // 5b. Optional full call tracer (env IPATOOL_CALL_TRACE). One code hook spanning
+    //     everything executable — images, shim stubs, and the scratch/heap/stack
+    //     regions — so calls into dynamically mapped code (mmap'd buffers land in the
+    //     heap) are captured at their real target instead of leaking a stale pending
+    //     call onto the next in-range instruction.
+    {
+        auto on = [](const char* name) {
+            const char* v = std::getenv(name);
+            return v && *v && *v != '0';
+        };
+        m->traceCalls_ = on("IPATOOL_CALL_TRACE");
+        m->traceJmps_  = on("IPATOOL_JMP_TRACE");
+        if (m->traceCalls_ || m->traceJmps_)
+            UCK(uc_hook_add(m->uc_, &m->traceHook_, UC_HOOK_CODE,
+                            reinterpret_cast<void*>(&CryptoEngine::TraceCallback), m.get(),
+                            kCoreFPBase, kStackBase + kStackSize - 1),
+                "add trace hook");
+    }
+
     // 6. Register CoreADI as a dlopen'able dylib. It uses a real handle (its path
     //    is NOT the CoreFP sentinel), so dlsym matches it by handle in dylibs_.
     //    (CoreFP is handled via coreExports_ above, not here — see step 4.)
@@ -163,6 +309,67 @@ std::unique_ptr<CryptoEngine> CryptoEngine::CreateFromAMS(
     m->hostUUID_  = uuid;
     m->adiLoaded_ = true;
 
+    // 8b. Build the call-trace symbol map (only when tracing). Every image symbol
+    //     by its obfuscated nlist/export name, then the readable catalina_symbols.h
+    //     names overlaid on the entry points we resolve by name. Resolve-by-name,
+    //     so the advisory offsets in that header are irrelevant here.
+    if (m->traceCalls_ || m->traceJmps_) {
+        auto all = [&](MachImage* img, uint64_t base) {
+            img->ForEachSymbol(base, [&](const std::string& n, uint64_t a) {
+                m->symNames_.emplace(a, n);   // first name wins for a given address
+            });
+        };
+        all(imgAms.get(),     kAgentBase);
+        all(imgCoreFP.get(),  kCoreFPBase);
+        all(imgCoreADI.get(), kCoreADIBase);
+
+        // Readable overlay (overwrites the obfuscated name at that address).
+        auto nm = [&](uint64_t a, const char* friendly) { if (a) m->symNames_[a] = friendly; };
+        nm(m->ADIProvisioningStart,     "ADIProvisioningStart");
+        nm(m->ADIProvisioningEnd,       "ADIProvisioningEnd");
+        nm(m->ADIOTPRequest,            "ADIOTPRequest");
+        nm(m->ADIProvisioningErase,     "ADIProvisioningErase");
+        nm(m->ADISynchronize,           "ADISynchronize");
+        nm(m->ADISetIDMSRouting,        "ADISetIDMSRouting");
+        nm(m->ADIGetIDMSRouting,        "ADIGetIDMSRouting");
+        nm(m->FairPlayInitContext,      "FairPlayInitContext");
+        nm(m->FairPlayCryptBegin,       "FairPlayCryptBegin");
+        nm(m->FairPlayDecryptOneSample, "FairPlayDecryptOneSample");
+        nm(m->FairPlayCryptEndAll,      "FairPlayCryptEndAll");
+        nm(m->FairPlayKeybagSyncData,   "FairPlayKeybagSyncData");
+        nm(m->FairPlayImportKeybagData, "FairPlayImportKeybagData");
+        nm(m->FairPlayDisposeStorage,   "FairPlayDisposeStorage");
+        nm(m->FairPlaySAPInit,          "FairPlaySAPInit");
+        nm(m->FairPlaySAPExchange,      "FairPlaySAPExchange");
+        nm(m->FairPlaySAPSign,          "FairPlaySAPSign");
+        nm(m->FairPlaySAPTeardown,      "FairPlaySAPTeardown");
+
+        auto nmImg = [&](MachImage* img, uint64_t base, const char* obf, const char* friendly) {
+            try { m->symNames_[img->Export(obf, base)] = friendly; } catch (...) {}
+        };
+        nmImg(imgCoreADI.get(), kCoreADIBase, cat::coreadi::Worker, "CoreADI::Worker");
+        nmImg(imgCoreADI.get(), kCoreADIBase, cat::coreadi::Second, "CoreADI::Second");
+        nmImg(imgCoreFP.get(),  kCoreFPBase,  cat::corefp::Export1, "CoreFP::Export1");
+        nmImg(imgCoreFP.get(),  kCoreFPBase,  cat::corefp::Export2, "CoreFP::Export2");
+        nmImg(imgCoreFP.get(),  kCoreFPBase,  cat::corefp::Export3, "CoreFP::Export3");
+        nmImg(imgCoreFP.get(),  kCoreFPBase,  cat::corefp::Export4, "CoreFP::Export4");
+        nmImg(imgCoreFP.get(),  kCoreFPBase,  cat::corefp::Export5, "CoreFP::Export5");
+        nmImg(imgCoreFP.get(),  kCoreFPBase,  cat::corefp::Export6, "CoreFP::Export6");
+
+        // Per-image segment map, so the tracer can tell __TEXT code from a jump that
+        // landed in __DATA/__LINKEDIT (which looks like "CoreFP+huge offset" otherwise).
+        auto addImg = [&](MachImage* img, uint64_t base, const char* name) {
+            TraceImg ti{ base, name, {} };
+            img->ForEachSegment(base, [&](const std::string& sn, uint64_t s, uint64_t e) {
+                ti.segs.push_back({ s, e, sn, sn == "__TEXT" || sn == "__TEXT_EXEC" });
+            });
+            m->traceImgs_.push_back(std::move(ti));
+        };
+        addImg(imgCoreFP.get(),  kCoreFPBase,  "CoreFP");
+        addImg(imgAms.get(),     kAgentBase,   "AppleMediaServices");
+        addImg(imgCoreADI.get(), kCoreADIBase, "CoreADI");
+    }
+
     return m;
 }
 
@@ -177,6 +384,8 @@ CryptoEngine::~CryptoEngine() {
 
 uint64_t CryptoEngine::Invoke(uint64_t fn, std::initializer_list<uint64_t> args) {
     if (!fn) throw std::runtime_error("entry point is zero");
+
+    pending_ = Pending::None; // don't carry a half-seen call/jmp across emulation runs
 
     shims_->BeforeInvoke();
 

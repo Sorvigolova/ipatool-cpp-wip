@@ -319,6 +319,11 @@ void SapShims::CoalesceFreeBlocks() {
 
 // ─── Resolve ──────────────────────────────────────────────────────────────────
 
+const std::string* SapShims::NameForStub(uint64_t addr) const {
+    auto it = entries_.find(addr);
+    return it == entries_.end() ? nullptr : &it->second.first;
+}
+
 uint64_t SapShims::Resolve(std::string_view name) {
     std::string key(name);
     auto it = symbols_.find(key);

@@ -6,9 +6,11 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 struct uc_struct;
@@ -248,4 +250,30 @@ private:
     uint64_t FairPlaySAPExchange = 0; // _Mib5yocT
     uint64_t FairPlaySAPSign     = 0; // _Fc3vhtJDvr
     uint64_t FairPlaySAPTeardown = 0; // _IPaI1oem5iL
+
+    // ── optional call tracer (env IPATOOL_CALL_TRACE) ──────────────────────────
+    // When enabled, a UC_HOOK_CODE over the image + shim span prints every guest
+    // `call` as "[call] from -> to". The target is taken for free as the NEXT
+    // executed instruction, so a call only needs to be *detected* by opcode here —
+    // no ModRM/SIB/RIP decode, so rel32, register and memory calls all work.
+    // Off by default: a per-instruction hook is very verbose and noticeably slower.
+    uc_hook  traceHook_   = 0;
+    bool     traceCalls_  = false;   // IPATOOL_CALL_TRACE
+    bool     traceJmps_   = false;   // IPATOOL_JMP_TRACE
+    enum class Pending : uint8_t { None, Call, Jmp };
+    Pending  pending_     = Pending::None;
+    uint64_t pendingSite_ = 0;
+    // addr → function name, EXACT match only (no nearest-below: boundaries are
+    // unknowable in this flattened code). Built in CreateFromAMS from the images'
+    // symbol tables (obfuscated nlist/export names) with the readable
+    // catalina_symbols.h names overlaid on the entry points we resolve by name.
+    std::map<uint64_t, std::string> symNames_;
+    // Per-image segment map for the tracer, so an address is labelled by its real
+    // segment (CoreFP:__DATA+0x…) instead of assuming the whole slot is __TEXT code.
+    struct TraceSeg { uint64_t start, end; std::string seg; bool isText; };
+    struct TraceImg { uint64_t base; const char* name; std::vector<TraceSeg> segs; };
+    std::vector<TraceImg> traceImgs_;
+    static void TraceCallback(uc_engine* uc, uint64_t addr, uint32_t size, void* user);
+    void        OnTrace(uint64_t addr);
+    std::string TraceLabel(uint64_t addr, bool isTarget) const;
 };

@@ -45,6 +45,18 @@ public:
         return Export(symbol, loadBase);
     }
 
+    // Visit every known symbol (exports + local nlist) as (name, address) with the
+    // address already relocated to loadBase. Used to build an address→name map for
+    // the call tracer; resolve-by-name, so the catalina_symbols.h offsets are moot.
+    void ForEachSymbol(uint64_t loadBase,
+                       const std::function<void(const std::string&, uint64_t)>& cb) const;
+
+    // Visit each mapped segment (skipping __PAGEZERO) as (name, start, end) with the
+    // range relocated to loadBase. Lets a consumer label an address by its segment
+    // (__TEXT vs __DATA/__LINKEDIT) instead of assuming the whole slot is code.
+    void ForEachSegment(uint64_t loadBase,
+                        const std::function<void(const std::string&, uint64_t start, uint64_t end)>& cb) const;
+
     // Apply dyld rebases and external bindings to the data buffer in-place.
     // resolve(symbolName) must return the emulator load address of that symbol,
     // or throw std::runtime_error("…") if unknown.

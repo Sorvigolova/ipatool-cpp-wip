@@ -568,6 +568,23 @@ uint64_t MachImage::Export(std::string_view symbol, uint64_t loadBase) const {
     return loadBase + (vmAddr - imageBase_);
 }
 
+void MachImage::ForEachSymbol(uint64_t loadBase,
+    const std::function<void(const std::string&, uint64_t)>& cb) const {
+    for (const auto& [name, vmAddr] : exports_) {
+        if (vmAddr < imageBase_) continue;
+        cb(name, loadBase + (vmAddr - imageBase_));
+    }
+}
+
+void MachImage::ForEachSegment(uint64_t loadBase,
+    const std::function<void(const std::string&, uint64_t, uint64_t)>& cb) const {
+    for (const auto& s : segments_) {
+        if (s.name == "__PAGEZERO" || s.vmAddr < imageBase_) continue;
+        uint64_t start = loadBase + (s.vmAddr - imageBase_);
+        cb(s.name, start, start + s.vmSize);
+    }
+}
+
 // ─── Relocate ────────────────────────────────────────────────────────────────
 
 void MachImage::Relocate(uint64_t loadBase,
