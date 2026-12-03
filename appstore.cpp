@@ -1,8 +1,15 @@
 #include "appstore.h"
-#include "SapSigner.h"   // SAP signing (v2.4.0+)
+#include "SapSigner.h"   // SAP signing (v2.4.0+) + SapBase64
 #include "device_mac.h"  // device MAC / GUID
 #include "CryptoEngine.h"
+#include "plist.h"       // PlistValue / encode_plist_xml / decode_plist / base64_*
+#include "sha2.h"        // sha2::digest — GSA identity LU
+#include "protect.h"     // SecureString — in-memory PET/token protection
+#include "apple_ca.h"    // APPLE_GSA_CA_BUNDLE — gsa.apple.com trust anchor
+#include <span>
+#include <utility>
 #include <thread>
+#include <mutex>         // serialize PSA MD5 across parallel-download workers
 #include <chrono>
 #include <fstream>
 #include <set>
@@ -229,6 +236,16 @@ static std::string md5_buf_hex(const uint8_t* data, size_t len) {
     unsigned char md[16];
 #if MBEDTLS_VERSION_MAJOR >= 4
     static const psa_status_t initrc = psa_crypto_init(); (void)initrc;  // idempotent
+    // PSA keeps global state (driver dispatch / key store) that mbedTLS guards only
+    // when MBEDTLS_THREADING_C is set. The from-source builds patch that in, but the
+    // vcpkg (MSVC) mbedTLS does NOT — and the parallel chunk downloader calls this
+    // from 4 worker threads at once, which would race on that global state. So
+    // serialize the PSA call ourselves; it makes every build safe regardless of the
+    // mbedTLS threading config. MD5 of one chunk is trivial next to the network
+    // fetch, so the lock costs nothing in practice. (The legacy branch below uses a
+    // local context and is already reentrant, so it needs no lock.)
+    static std::mutex psa_md5_mtx;
+    std::lock_guard<std::mutex> psa_lk(psa_md5_mtx);
     size_t mdlen = 0;
     if (psa_hash_compute(PSA_ALG_MD5, data, len, md, sizeof(md), &mdlen) != PSA_SUCCESS
         || mdlen != sizeof(md))
@@ -548,12 +565,10 @@ std::string build_query(const std::map<std::string, std::string>& params) {
 
 // ── Debug request/response dumps (--debug) ────────────────────────────────────
 
-// Session tokens are shortened so a --debug log can be shared safely.
+// Credentials / account identifiers are masked (equal-length) so a --debug log
+// can be shared safely. Shared policy lives in ipt::mask_header_value.
 static std::string debug_mask_header(const std::string& name, const std::string& value) {
-    if (name == "X-Token" && value.size() > 8)
-        return value.substr(0, 4) + "..." + value.substr(value.size() - 4)
-             + " (" + std::to_string(value.size()) + " chars)";
-    return value;
+    return ipt::mask_header_value(name, value);
 }
 
 // Write a UTF-8 string to stderr. On a real Windows console we go through
@@ -595,15 +610,17 @@ static void debug_dump_request(const char* label, const char* method,
     debug_err(o.str());
 }
 
-static void debug_dump_response(const char* label, const HttpResponse& res) {
+static void debug_dump_response(const char* label, const HttpResponse& res,
+                                bool showBody = true) {
     std::ostringstream o;
     o << "[DEBUG] -- " << label << " response --\n"
       << "[DEBUG] status: " << res.statusCode << "\n"
       << "[DEBUG] response headers:\n";
     for (auto& [k, v] : res.headers)
-        o << "  " << k << ": " << v << "\n";
+        o << "  " << k << ": " << debug_mask_header(k, v) << "\n";
     o << "[DEBUG] response body (" << res.body.size() << " bytes):\n"
-      << (res.body.empty() ? "<empty>" : res.body) << "\n";
+      << (!showBody ? "<not shown>"
+                    : (res.body.empty() ? "<empty>" : res.body)) << "\n";
     debug_err(o.str());
 }
 
@@ -693,7 +710,6 @@ static bool is_redownload_unavailable(const PlistDict& d) {
 
 Account AppStore::login(const std::string& email,
               const std::string& password,
-              const std::string& authCode,
               const std::string& endpoint)
 {
     // Start every sign-in from a clean slate: a stale session cookie left over
@@ -728,7 +744,8 @@ Account AppStore::login(const std::string& email,
         sapCfg.version        = bag.sapVersion;
         sapCfg.hardwareID     = bag.hardwareID;
 
-        // Share the one CryptoEngine (FairPlay/ADI) — SAP runs on it too.
+        // Share AppStore's one CryptoEngine (FairPlay/ADI) — SAP runs on it too,
+        // so no second AppleMediaServices+CoreFP emulator is loaded.
         signer = SapSigner::Create(sapCfg, engine());
     } catch (const std::exception& e) {
         throw IpaError(std::string("failed to initialize SAP signer: ") + e.what());
@@ -737,7 +754,7 @@ Account AppStore::login(const std::string& email,
         throw IpaError("failed to initialize SAP signer");
     if (m_debug) fprintf(stderr, "[DEBUG] SAP signer initialized OK\n");
 
-    return do_login(email, password, authCode, guid, loginEndpoint, *signer);
+    return do_login(email, password, guid, loginEndpoint, *signer);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -862,7 +879,7 @@ AppStore::ListPurchasesOutput AppStore::list_purchases(const Account& acc, int p
     try {
         if (m_debug) debug_dump_request("list-purchases", "GET", url, headers, "");
         res = m_http.get(url, headers);
-        if (m_debug) debug_dump_response("list-purchases", res);
+        if (m_debug) debug_dump_response("list-purchases", res, /*showBody=*/false);
     } catch (const DnsResolveError&) {
         // The stored pod's hostname would not resolve. With no pod at all this is
         // a genuine DNS failure — let it propagate. Otherwise the stored pod is
@@ -872,7 +889,7 @@ AppStore::ListPurchasesOutput AppStore::list_purchases(const Account& acc, int p
         std::string base = build_url("");    // https://buy.itunes.apple.com/…
         if (m_debug) debug_dump_request("list-purchases(fallback)", "GET", base, headers, "");
         res = m_http.get(base, headers);
-        if (m_debug) debug_dump_response("list-purchases(fallback)", res);
+        if (m_debug) debug_dump_response("list-purchases(fallback)", res, /*showBody=*/false);
     }
 
     // Follow 302 redirects. FOLLOWLOCATION is off in the HTTP client, so we do it
@@ -892,7 +909,7 @@ AppStore::ListPurchasesOutput AppStore::list_purchases(const Account& acc, int p
         if (loc == res.headers.end() || loc->second.empty()) break;
         if (m_debug) debug_dump_request("list-purchases(redir)", "GET", loc->second, headers, "");
         res = m_http.get(loc->second, headers);
-        if (m_debug) debug_dump_response("list-purchases(redir)", res);
+        if (m_debug) debug_dump_response("list-purchases(redir)", res, /*showBody=*/false);
     }
 
     ListPurchasesOutput out;
@@ -946,7 +963,6 @@ AppStore::DownloadOutput AppStore::download(const Account& acc,
                         const std::string& songDownloadDoneEndpoint)
 {
     std::string guid = get_guid();
-    m_regeneratedKbsync.clear();
 
     // Stateless 3-endpoint cascade (volumeStoreDownloadProduct → redownloadProduct
     // → updateProduct). Returns a served songList with sinf data, or throws
@@ -1122,9 +1138,10 @@ AppStore::DownloadOutput AppStore::download(const Account& acc,
             if (!s.dpInfo.empty()) { dpInfo = s.dpInfo; break; }
         }
 
-        // Name the file by the preflight's <product> version, not the store
-        // metadata's bundleShortVersionString (Apple sometimes reports the current
-        // version for an old build). The preflight is a small unencrypted XAR.
+        // The store metadata version can be wrong for an old externalVersionID
+        // (Apple glitch), so pull the real version out of the preflight package's
+        // Distribution (<product version>) before it goes into the filename.
+        // Best-effort: keep the metadata version if the probe fails.
         {
             std::string pfURL = dict_str(metadata, "preflightPackageURL");
             if (pfURL.empty()) pfURL = dict_str(item, "preflightPackageURL");
@@ -1140,7 +1157,7 @@ AppStore::DownloadOutput AppStore::download(const Account& acc,
                             version = pfVer;
                         }
                     }
-                } catch (const std::exception&) { /* best-effort — keep metadata version */ }
+                } catch (const std::exception&) { }
             }
         }
 
@@ -1213,10 +1230,10 @@ AppStore::DownloadOutput AppStore::download(const Account& acc,
     }
 
     // ── iOS IPA path ────────────────────────────────────────────────────────
-    // Name the file by the IPA's own Info.plist version, not the store metadata's
-    // bundleShortVersionString — the latter sometimes reports the CURRENT version
-    // for an old externalVersionID (Apple glitch). Range-read the Info.plist (no
-    // full download); on any failure keep the metadata version.
+    // The store metadata version can be wrong for an old externalVersionID
+    // (Apple glitch), so pull the real version out of the IPA's Info.plist
+    // before it goes into the output filename. Best-effort: keep the
+    // metadata version if the probe fails.
     try {
         std::string infoPlist;
         if (fetch_ipa_info_plist(m_http, downloadURL, infoPlist, nullptr)) {
@@ -1228,7 +1245,7 @@ AppStore::DownloadOutput AppStore::download(const Account& acc,
                 version = plistVer;
             }
         }
-    } catch (const std::exception&) { /* best-effort — keep metadata version */ }
+    } catch (const std::exception&) { }
 
     std::string dest    = resolve_destination(app, version, outputPath, displayName);
     std::string tmpDest = dest + ".tmp";
@@ -1245,7 +1262,7 @@ AppStore::DownloadOutput AppStore::download(const Account& acc,
 
     verify_and_report(tmpDest);
 
-    apply_patches(item, acc, tmpDest, dest, sinfs);
+    apply_patches(item, acc, tmpDest, dest, sinfs, version);
     fs::remove(ipt::fs_path(tmpDest));
 
     return {dest, sinfs};
@@ -1262,7 +1279,6 @@ AppStore::ListVersionsOutput AppStore::list_versions(const Account& acc,
                         const std::string& kbsyncB64)
 {
     std::string guid = get_guid();
-    m_regeneratedKbsync.clear();
 
     // Stateless 3-endpoint cascade; list-versions needs only item metadata, so
     // sinf data is not required (needSinfs=false).
@@ -1752,7 +1768,6 @@ AppStore::GetVersionMetadataOutput AppStore::get_version_metadata(const Account&
                                                const std::string& kbsyncB64)
 {
     std::string guid = get_guid();
-    m_regeneratedKbsync.clear();
 
     // Stateless 3-endpoint cascade; get-version-metadata needs only item metadata.
     PlistDict data = resolve_download(acc, app, guid, versionID,
@@ -1845,9 +1860,9 @@ AppStore::GetVersionMetadataOutput AppStore::get_version_metadata(const Account&
                 if (!pf.body.empty()) {
                     out.minimumOSVersion = min_os_from_pfpkg(pf.body);
 
-                    // Prefer the preflight's <product> version over the store
-                    // metadata's bundleShortVersionString (Apple sometimes reports
-                    // the current version for an old build).
+                    // Prefer the preflight Distribution's <product version> over
+                    // the store metadata's bundleShortVersionString (same Apple
+                    // glitch: metadata can report the CURRENT marketing version).
                     std::string pfVer = version_from_pfpkg(pf.body);
                     if (!pfVer.empty()) {
                         if (m_debug && !out.displayVersion.empty() && out.displayVersion != pfVer)
@@ -1902,6 +1917,11 @@ std::vector<uint8_t> AppStore::generate_kbsync(uint64_t dsid) {
         fprintf(stderr, "[DEBUG] kbsync: generating via FairPlay emulation, "
                         "this can take up to a minute...\n");
 
+    // Catalina asset set: AppleMediaServices is the FairPlay agent (it dlopen()s
+    // CoreADI + CoreFP and carries the ADI/FairPlay workers as local symbols,
+    // resolved by name in CreateFromAMS). All four assets must come from the same
+    // Catalina set — mixing versions (e.g. a Mavericks agent with Catalina
+    // CoreFP/icxs) is a cross-version mismatch and fails GlobalInit with -42408.
     auto machine = CryptoEngine::CreateFromAMS(
         load_binary_asset("AppleMediaServices"),
         load_binary_asset("CoreFP"),
@@ -1933,15 +1953,9 @@ constexpr uint64_t kAnonAdiDSID    = ~uint64_t(0);
 // finish and the AMD-carrying commerce requests.
 constexpr const char* PROV_AUTH_UA =
     "Configurator/2.21 (Macintosh; OS X 15.7; 24G222) AppleWebKit/0620.2.4.11.6";
-// Fallbacks = what the Mac App Store bag (bag.xml?ix=5, MacAppStore UA) serves
-// for md-/amd-finish-provisioning (Nov 2026).
-constexpr const char* kDefaultMdFinishURL =
-    "https://auth.itunes.apple.com/auth/v1/otp/1.0/finish";
-constexpr const char* kDefaultAmdFinishURL =
-    "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish";
-// md-/amd-sync-machine as the Mac App Store bag lists them (server action SM).
-constexpr const char* kDefaultMdSyncURL  = "https://auth.itunes.apple.com/auth/v1/otp/1.0/sync";
-constexpr const char* kDefaultAmdSyncURL = "https://auth.itunes.apple.com/auth/v1/otp/1.5/sync";
+// md-/amd-finish-provisioning and md-/amd-sync-machine come from the native bag
+// (no hard-coded fallbacks): Apple moves these around, and a stale default just
+// fails confusingly, so prov_finish_url()/prov_sync_url() throw if the bag omits them.
 
 void prov_log(const std::string& s) {
     if (g_adiLog) debug_err("[ADI] " + s + "\n");
@@ -1949,6 +1963,10 @@ void prov_log(const std::string& s) {
 
 std::string dsid_str(uint64_t dsid) {
     if (dsid == kAnonAdiDSID) return "-1 (anonymous)";
+    // anisette pseudo-DSIDs (e.g. -2 for the GSA machine) read as huge unsigned
+    // values; show them signed. Real account DSIDs are positive and print as-is.
+    if (static_cast<int64_t>(dsid) < 0)
+        return std::to_string(static_cast<int64_t>(dsid));
     return std::to_string(dsid);
 }
 
@@ -2033,7 +2051,7 @@ CryptoEngine& AppStore::engine() {
         load_binary_asset("CoreFP"),
         load_binary_asset("CoreFP.icxs"),
         load_binary_asset("CoreADI"),
-        SapSigner::LocalHardwareID());  // seeds _get_mac_address so SAP shares this engine
+        SapSigner::LocalHardwareID());  // seeds _get_mac_address so SAP can share this engine
 
     // Saved state first: FairPlay's global init reads the SC Info keybag.
     if (!m_adiStatePath.empty()) {
@@ -2089,16 +2107,23 @@ void AppStore::adi_save() {
 std::string AppStore::prov_finish_url(uint64_t /*dsid*/) const {
     // The endpoint follows the header family the server used (md → otp/1.0,
     // amd → otp/1.5 in the Mac App Store bag); either one accepts an account
-    // DSID or the anonymous -1, so the DSID does not pick the endpoint.
-    if (m_mdFamily == "X-Apple-AMD")
-        return !m_bagAmdFinish.empty() ? m_bagAmdFinish : kDefaultAmdFinishURL;
-    return !m_bagMdFinish.empty() ? m_bagMdFinish : kDefaultMdFinishURL;
+    // DSID or the anonymous -1, so the DSID does not pick the endpoint. No
+    // fallback — the bag is the source of truth (Apple moves these around).
+    if (m_mdFamily == "X-Apple-AMD") {
+        if (m_bagAmdFinish.empty()) throw IpaError("bag has no amd-finish-provisioning URL");
+        return m_bagAmdFinish;
+    }
+    if (m_bagMdFinish.empty()) throw IpaError("bag has no md-finish-provisioning URL");
+    return m_bagMdFinish;
 }
 
 std::string AppStore::prov_sync_url() const {
-    if (m_mdFamily == "X-Apple-AMD")
-        return !m_bagAmdSync.empty() ? m_bagAmdSync : kDefaultAmdSyncURL;
-    return !m_bagMdSync.empty() ? m_bagMdSync : kDefaultMdSyncURL;
+    if (m_mdFamily == "X-Apple-AMD") {
+        if (m_bagAmdSync.empty()) throw IpaError("bag has no amd-sync-machine URL");
+        return m_bagAmdSync;
+    }
+    if (m_bagMdSync.empty()) throw IpaError("bag has no md-sync-machine URL");
+    return m_bagMdSync;
 }
 
 void AppStore::prov_add_md(std::map<std::string, std::string>& hdrs, uint64_t dsid,
@@ -2592,41 +2617,16 @@ PlistDict AppStore::resolve_download(const Account& acc, const App& app,
 
     // ── 1) volumeStoreDownloadProduct (bag, kbsync) ─────────────────────────
     if (!volumeStoreDownloadEndpoint.empty() && !kbsyncB64.empty()) {
-        std::string kb = kbsyncB64;               // may be swapped for a fresh blob below
+        const std::string& kb = kbsyncB64;        // freshly generated by the caller this run
         int st = 0;
         vsData = volume_store_download_product(acc, app, guid, volumeStoreDownloadEndpoint,
                                                kb, externalVersionID,
                                                /*authed=*/false, st);
         if (served(vsData)) return vsData;
 
-        // HTTP >= 500 here means the kbsync blob was rejected (it is bound to
-        // DSID + hardwareID and goes stale). Regenerate it ONCE and retry this
-        // endpoint right away with the fresh blob — a stale kbsync shouldn't cost
-        // a whole second run. The fresh blob is handed to the caller to cache.
-        // If the retry is still >= 500 the kbsync is fresh, so it is not the
-        // problem: we stop retrying here and fall through to the cascade with the
-        // same failure handling as the first attempt.
-        if (st >= 500) {
-            try {
-                uint64_t dsid = std::stoull(acc.directoryServicesID);
-                std::string fresh = SapBase64::Encode(generate_kbsync(dsid));
-                if (!fresh.empty()) {
-                    m_regeneratedKbsync = fresh;   // caller caches this instead of clearing
-                    kb = fresh;
-                    if (m_debug)
-                        fprintf(stderr, "[DEBUG] volumeStoreDownload HTTP %d - regenerated kbsync, retrying\n", st);
-                    int stR = 0;
-                    vsData = volume_store_download_product(acc, app, guid, volumeStoreDownloadEndpoint,
-                                                           kb, externalVersionID,
-                                                           /*authed=*/false, stR);
-                    if (served(vsData)) return vsData;
-                    st = stR;                      // keep handling errors on the retry response
-                }
-            } catch (const std::exception& e) {
-                if (m_debug) fprintf(stderr, "[DEBUG] kbsync regeneration failed (%s)\n", e.what());
-            }
-        }
-
+        // The kbsync is generated fresh every run (seconds old), so an HTTP >= 500
+        // here is a real refusal, not a stale-blob rejection — nothing to retry
+        // for kbsync. Fall through to the normal failure cascade below.
         vsFailure = failure_of(vsData);
 
         // 2042 AuthTokenResumeFreeBuy → one retry with hasBeenAuthedForBuy
@@ -3025,33 +3025,34 @@ AppStore::BagOutput AppStore::fetch_bag(const std::string& guidArg) {
 // ── Login implementation ─────────────────────────────────────────────────
 
 // ── Debug helpers for the SAP-signed authenticate request ────────────────
-// The authenticate body carries the plain password (+ 2FA code); mask it so
-// --debug output can be shared without leaking credentials.
-static std::string mask_plist_password(const std::string& body) {
-    static const std::string kKey = "<key>password</key>";
+// The authenticate request/response plists carry credentials (password/PET,
+// passwordToken, clearToken) and account PII (Apple ID, name, DSIDs) — mask them
+// all (equal-length) so --debug output can be shared safely. creditBalance /
+// freeSongBalance are left visible on purpose (useful, not identifying).
+static std::string mask_plist_credentials(const std::string& body) {
     std::string out = body;
-    size_t k = out.find(kKey);
-    if (k == std::string::npos) return out;
-    size_t open  = out.find("<string>", k + kKey.size());
-    size_t close = (open == std::string::npos) ? open : out.find("</string>", open);
-    if (open == std::string::npos || close == std::string::npos) return out;
-    open += 8; // strlen("<string>")
-    out.replace(open, close - open, "********");
+    for (const char* key : {
+             "password", "passwordToken", "clearToken",   // credentials
+             "appleId", "firstName", "lastName",           // identity / PII
+             "altDsid", "dsPersonId", "dsid",              // account identifiers
+         })
+        ipt::mask_plist_field(out, key);
     return out;
 }
 
 static void debug_dump_auth_request(const std::string& url,
                                     const std::map<std::string, std::string>& headers,
                                     const std::string& body) {
-    debug_dump_request("SAP-signed authenticate (password masked)", "POST",
-                       url, headers, mask_plist_password(body));
+    // The credential is always masked — password or short-lived PET alike.
+    debug_dump_request("SAP-signed authenticate", "POST", url, headers,
+                       mask_plist_credentials(body));
 }
 
 static void debug_dump_auth_response(const HttpResponse& res) {
-    // A 302 pod redirect echoes our request plist back in its body,
-    // password included — mask the response the same way as the request.
+    // A 302 pod redirect echoes our request plist back in its body, and a success
+    // response carries the fresh passwordToken — mask both like the request.
     HttpResponse masked = res;
-    masked.body = mask_plist_password(res.body);
+    masked.body = mask_plist_credentials(res.body);
     debug_dump_response("authenticate", masked);
 }
 
@@ -3061,7 +3062,6 @@ static void debug_dump_auth_response(const HttpResponse& res) {
 
 Account AppStore::do_login(const std::string& email,
                  const std::string& password,
-                 const std::string& authCode,
                  const std::string& guid,
                  const std::string& baseEndpoint,
                  SapSigner& signer)
@@ -3073,17 +3073,17 @@ Account AppStore::do_login(const std::string& email,
     PlistDict    lastData;
 
     for (int attempt = 1; retry && attempt <= 4; attempt++) {
-        // Pod redirect: Apple expects attempt=1, not the outer loop counter
+        // Pod redirect: Apple expects attempt=1, not the outer loop counter.
         int requestAttempt = fromRedirect ? 1 : attempt;
-        // Native endpoint: the 2FA retry (password + code) is attempt 2.
-        if (!authCode.empty()) requestAttempt = 2;
         fromRedirect = false;
 
+        // GSA already handled 2FA — the password here is always the PET, sent
+        // verbatim (no code appended).
         PlistDict payload;
         payload["appleId"]  = PlistValue::makeString(email);
         payload["attempt"]  = PlistValue::makeString(std::to_string(requestAttempt));
         payload["guid"]     = PlistValue::makeString(guid);
-        payload["password"] = PlistValue::makeString(password + strip_spaces(authCode));
+        payload["password"] = PlistValue::makeString(password);
         payload["rmp"]      = PlistValue::makeString("0");
         payload["why"]      = PlistValue::makeString("signIn");
 
@@ -3171,9 +3171,11 @@ Account AppStore::do_login(const std::string& email,
             continue;
         }
 
-        if (failureType.empty() && authCode.empty()
-                   && customerMessage == CUSTOMER_MSG_BAD_LOGIN) {
-            throw AuthCodeRequired();
+        if (failureType.empty() && customerMessage == CUSTOMER_MSG_BAD_LOGIN) {
+            // We sent a valid, 2FA-complete PET — if the native endpoint still
+            // rejects it, that's a server/transport failure, not a credential
+            // problem. Fail hard; no 2FA prompt, no retry.
+            throw IpaError("native authentication rejected the PET");
         } else if (failureType.empty()
                    && customerMessage == CUSTOMER_MSG_ACCOUNT_DISABLED) {
             throw IpaError("account is disabled");
@@ -3287,7 +3289,8 @@ void AppStore::apply_patches(const PlistDict& item,
                    const Account&   acc,
                    const std::string& srcPath,
                    const std::string& dstPath,
-                   const std::vector<Sinf>& sinfs)
+                   const std::vector<Sinf>& sinfs,
+                   const std::string& displayVersion)
 {
 #ifdef HAVE_MINIZIP
     auto metaIt = item.find("metadata");
@@ -3298,6 +3301,14 @@ void AppStore::apply_patches(const PlistDict& item,
     // Add account identity fields
     metadata["appleId"]  = PlistValue::makeString(acc.email);
     metadata["userName"] = PlistValue::makeString(acc.name);
+
+    // Override the version with the one computed from the IPA's own Info.plist.
+    // The store metadata's bundleShortVersionString sometimes reports the CURRENT
+    // marketing version for an old externalVersionID (Apple glitch), so without
+    // this the embedded iTunesMetadata.plist would disagree with both the Info.plist
+    // and the download filename. Empty = probe failed upstream → keep store value.
+    if (!displayVersion.empty())
+        metadata["bundleShortVersionString"] = PlistValue::makeString(displayVersion);
 
     // purchaseDate — current download time (iTunes uses download time, not purchase time)
     time_t now = std::time(nullptr);
@@ -3589,17 +3600,233 @@ int64_t AppStore::file_size(const std::string& path) {
     return ec ? 0 : (int64_t)sz;
 }
 
-// ── String helpers ────────────────────────────────────────────────────────
-
-std::string AppStore::strip_spaces(const std::string& s) {
-    std::string out;
-    for (char c : s) if (c != ' ') out += c;
-    return out;
-}
-
 std::string AppStore::str_lower(const char* s) {
     std::string out(s);
     for (char& c : out) c = (char)tolower((unsigned char)c);
     return out;
 }
 
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GSA (Grand Slam) login — local software-anisette (CoreADI), SRP-6a handshake,
+// MidService machine provisioning, 2FA and PET harvest. See gsa.h / srp.h.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// GSA machine DSID (-2). Store anon provisioning uses kAnonAdiDSID (-1).
+static constexpr uint64_t kGsaMachineDSID = ~uint64_t(1);
+
+namespace {
+// ── Mac software-anisette identity (majd / akd parity) ───────────────────────
+// Every value derives from one persisted 16-byte seed, so provisioning and each
+// later GSA call present a single coherent machine. The Mid* provisioning URLs
+// come from the GSA bag (no hard-coded fallbacks) — see gsa_bag().
+constexpr const char* ANISETTE_CLIENT_INFO =
+    "<MacPro3,1> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+constexpr const char* ANISETTE_UA =
+    "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0";
+
+std::string gsa_to_hex(const std::vector<uint8_t>& b) {
+    static const char* h = "0123456789abcdef";
+    std::string s; s.reserve(b.size() * 2);
+    for (uint8_t c : b) { s.push_back(h[c >> 4]); s.push_back(h[c & 0x0F]); }
+    return s;
+}
+
+// X-Apple-I-MD-LU = hex(sha256(seed)); X-Mme-Device-Id = hex(seed) laid out as a UUID.
+std::pair<std::string, std::string> gsa_identity(const std::vector<uint8_t>& seed) {
+    const std::string lu = gsa_to_hex(sha2::digest(seed));
+    const std::string hx = gsa_to_hex(seed);            // 32 hex of the 16-byte seed
+    const std::string dev = hx.substr(0, 8) + "-" + hx.substr(8, 4) + "-" +
+                            hx.substr(12, 4) + "-" + hx.substr(16, 4) + "-" + hx.substr(20, 12);
+    return { lu, dev };
+}
+
+// MidService envelope: empty Header, Request = values (XML plist).
+std::string mid_body(const PlistDict& request) {
+    PlistDict root;
+    root["Header"]  = PlistValue::makeDict(PlistDict{});
+    root["Request"] = PlistValue::makeDict(request);
+    return encode_plist_xml(root);
+}
+
+// Provisioning headers: identity only — NO X-Apple-I-MD/-M (they don't exist
+// until the machine is provisioned; that's the chicken-and-egg the bag/lookup
+// and this step resolve).
+std::map<std::string, std::string> mid_headers(const std::string& lu, const std::string& dev) {
+    return {
+        {"Accept",            "*/*"},
+        {"Connection",        "close"},
+        {"Content-Type",      "text/x-xml-plist"},
+        {"User-Agent",        ANISETTE_UA},
+        {"X-Apple-I-MD-LU",   lu},
+        {"X-MMe-Client-Info", ANISETTE_CLIENT_INFO},
+        {"X-Mme-Device-Id",   dev},
+    };
+}
+
+PlistDict mid_response(const std::string& body) {
+    PlistDict d = decode_plist(body);
+    if (d.count("Response") && d.at("Response").isDict()) return d.at("Response").dictVal;
+    return d;
+}
+} // namespace
+
+HttpClient& AppStore::gsa_http() {
+    if (!m_gsaHttpReady) {
+        m_gsaHttp.set_ca_bundle(std::string(APPLE_GSA_CA_BUNDLE, APPLE_GSA_CA_BUNDLE_LEN));
+        m_gsaHttp.set_debug(m_debug);
+        m_gsaHttpReady = true;
+    }
+    return m_gsaHttp;
+}
+
+const std::map<std::string, std::string>& AppStore::gsa_bag_all() {
+    if (!m_gsaBagFetched) {                 // one bootstrap lookup per process
+        m_gsaBag        = gsa_fetch_bag(gsa_http(), ANISETTE_CLIENT_INFO, m_debug);
+        m_gsaBagFetched = true;
+    }
+    return m_gsaBag;
+}
+
+std::string AppStore::gsa_bag(const std::string& key) {
+    const auto& bag = gsa_bag_all();
+    auto it = bag.find(key);
+    if (it == bag.end() || it->second.empty())
+        throw IpaError("GSA bag has no URL for '" + key + "'");
+    return it->second;
+}
+
+void AppStore::gsa_load_identity() {
+    if (m_gsaIdentifier.size() == 16) return;   // already derived
+
+    // Device identity (lu = SHA-256(seed), dev = seed-as-UUID) is a deterministic
+    // function of the host MAC — the same hardwareID FairPlay/ADI already bind to.
+    // So there is no seed file: it's recomputed every run, nothing to persist or
+    // lose, and RINFO lives in adi.pb. One source of machine identity: the MAC.
+    const auto mac = device_mac_address();       // raw MAC bytes (throws if none)
+    const auto h   = sha2::digest(mac);          // 32 bytes
+    m_gsaIdentifier.assign(h.begin(), h.begin() + 16);
+    prov_log("GSA identity derived from hardware MAC");
+}
+
+AnisetteData AppStore::gsa_anisette() {
+    gsa_load_identity();
+
+    int32_t st = 0;
+    auto     otp   = engine().AdiRequestOTP(kGsaMachineDSID, &st);
+    uint64_t rinfo = engine().AdiGetIDMSRouting(kGsaMachineDSID);  // source of truth: adi.pb
+    if (rinfo == 0) rinfo = m_gsaRinfo;         // session fallback if adi.pb lacks it
+    if (!otp || rinfo == 0) {                   // unprovisioned, or RINFO missing from adi.pb
+        gsa_provision_machine(kGsaMachineDSID);
+        otp   = engine().AdiRequestOTP(kGsaMachineDSID, &st);
+        rinfo = engine().AdiGetIDMSRouting(kGsaMachineDSID);
+    }
+    if (!otp)
+        throw IpaError("GSA anisette: OTP unavailable (status " + std::to_string(st) + ")");
+    adi_save();   // the OTP counter lives in the ADI state
+
+    auto [lu, dev] = gsa_identity(m_gsaIdentifier);
+    AnisetteData a;
+    a.otp           = SapBase64::Encode(otp->otp);
+    a.machineID     = SapBase64::Encode(otp->machineID);
+    a.localUserUUID = lu;
+    a.routingInfo   = std::to_string(rinfo);    // RINFO read back from adi.pb
+    a.deviceID      = dev;
+    a.clientInfo    = ANISETTE_CLIENT_INFO;
+    a.serialNo      = make_fserial(get_guid());   // per-machine base64 serial (unique,
+                                                  // unlike the shared "0" software cohort)
+    a.clientTime    = "";           // GsaClient stamps ISO-8601 when empty
+    a.locale        = "en_US";
+    a.timezone      = "UTC";
+    return a;
+}
+
+void AppStore::gsa_provision_machine(uint64_t dsid) {
+    gsa_load_identity();
+    auto [lu, dev]   = gsa_identity(m_gsaIdentifier);
+    HttpClient& http = gsa_http();
+
+    // start → spim
+    prov_log("GSA MidService: start provisioning DSID " + dsid_str(dsid));
+    const std::string startUrl  = gsa_bag("midStartProvisioning");
+    const std::string startBody = mid_body(PlistDict{});
+    const auto        startHdrs = mid_headers(lu, dev);
+    if (m_debug) debug_dump_request("GSA MidService start", "POST", startUrl, startHdrs, startBody);
+    HttpResponse r1 = http.post(startUrl, startBody, startHdrs);
+    if (m_debug) debug_dump_response("GSA MidService start", r1);
+    if (r1.statusCode != 200)
+        throw IpaError("GSA provisioning start: HTTP " + std::to_string(r1.statusCode));
+    PlistDict resp1 = mid_response(r1.body);
+    std::vector<uint8_t> spim = base64_decode(dict_str(resp1, "spim"));
+    if (spim.empty()) throw IpaError("GSA provisioning: missing spim");
+
+    // ADI consumes spim, produces cpim + a session handle
+    auto sr = engine().AdiStartProvisioning(dsid, spim);
+
+    // finish {cpim} → ptm + tk + RINFO
+    PlistDict finReq;
+    finReq["cpim"] = PlistValue::makeString(
+        base64_encode(sr.clientData.data(), sr.clientData.size()));
+    prov_log("GSA MidService: finish provisioning");
+    const std::string finUrl  = gsa_bag("midFinishProvisioning");
+    const std::string finBody = mid_body(finReq);
+    const auto        finHdrs = mid_headers(lu, dev);
+    if (m_debug) debug_dump_request("GSA MidService finish", "POST", finUrl, finHdrs, finBody);
+    HttpResponse r2 = http.post(finUrl, finBody, finHdrs);
+    if (m_debug) debug_dump_response("GSA MidService finish", r2);
+    if (r2.statusCode != 200)
+        throw IpaError("GSA provisioning finish: HTTP " + std::to_string(r2.statusCode));
+    PlistDict resp2 = mid_response(r2.body);
+
+    std::vector<uint8_t> ptm = base64_decode(dict_str(resp2, "ptm"));
+    std::vector<uint8_t> tk  = base64_decode(dict_str(resp2, "tk"));
+    if (ptm.empty() || tk.empty()) throw IpaError("GSA provisioning: missing ptm/tk");
+
+    // RINFO is in the Response body (not a header)
+    try { m_gsaRinfo = std::stoull(dict_str(resp2, "X-Apple-I-MD-RINFO")); }
+    catch (...) { m_gsaRinfo = 0; }
+    if (m_gsaRinfo == 0) throw IpaError("GSA provisioning: bad routing info");
+
+    engine().AdiEndProvisioning(sr.session, ptm, tk);
+
+    // Hand RINFO to CoreADI so it persists inside adi.pb (Catalina GSA path).
+    int32_t rset = engine().AdiSetIDMSRouting(dsid, m_gsaRinfo);
+    prov_log("GSA RINFO set in CoreADI (status=" + std::to_string(rset) + ")");
+
+    adi_save();            // persist the ADI state — now carries DSID -2 + RINFO
+    prov_log("GSA provisioning complete (rinfo=" + std::to_string(m_gsaRinfo) + ")");
+}
+
+Account AppStore::login_gsa(const std::string& email,
+                            const std::string& password,
+                            const std::string& authCode,
+                            const GsaClient::CodeProvider& getCode) {
+    // 1. Grand Slam: SRP-6a → PET. gsa_anisette() provisions the -2 machine on
+    //    demand. 2FA is resolved entirely inside the GSA exchange: with a getCode
+    //    provider the whole push → code → validate → PET sequence runs in this one
+    //    call (no redundant SRP); without one GsaClient throws AuthCodeRequired for
+    //    the two-call contract. Unlike the plain native login, GSA tells a wrong
+    //    password apart from a real 2FA prompt (ec -22421/-22406 → IpaError(
+    //    "Incorrect Apple ID or password")), so the user isn't nudged toward a code
+    //    request that would burn an attempt.
+    AnisetteData ani = gsa_anisette();
+    GsaClient gsa(gsa_http(), m_debug);
+    gsa.set_bag(gsa_bag_all());   // share the once-per-process bag (no re-fetch per login_gsa)
+    GsaClient::Result r = gsa.login(email, password, ani, authCode, getCode);
+
+    // 2. Native authenticate with the PET as the password — passed verbatim, it
+    //    already carries Apple's trailing "PET" tag. This is the ordinary native
+    //    sign-in path (bag → SAP signing → reactive store/DSID-1 provisioning →
+    //    X-Token), so reuse it. No 2FA here — the PET is already 2FA-complete, so
+    //    login()/do_login() send it verbatim with no code to append. The PET is
+    //    decrypted from its SecureString only for this call and wiped right after.
+    if (m_debug) prov_log("GSA: PET obtained, running native authenticate");
+    SecureString::Guard pet = r.pet.decrypt();
+    Account acc = login(email, pet.str(), "");
+
+    // do_login stores its `password` argument as acc.password — but here that was the
+    // PET, which lasts ~5 min. A later silent relogin must re-run GSA SRP, which needs
+    // the real Apple ID password, so persist that instead of the throwaway PET.
+    acc.password.set(password);
+    return acc;
+}

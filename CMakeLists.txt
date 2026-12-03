@@ -746,6 +746,8 @@ add_executable(ipatool
     plist.cpp
     sha2.cpp
     aes.cpp
+    srp.cpp
+    gsa.cpp
     # SAP signing (v2.4.0+): Unicorn-based Apple dylib emulator
     MachImage.cpp
     ShimRuntime.cpp
@@ -763,6 +765,9 @@ add_executable(ipatool
     plist.h
     sha2.h
     aes.h
+    srp.h
+    gsa.h
+    apple_ca.h
     MachImage.h
     ShimRuntime.h
     SapSigner.h
